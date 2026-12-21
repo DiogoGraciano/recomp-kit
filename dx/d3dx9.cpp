@@ -20,8 +20,10 @@
 #include "dx.h"
 #include "../runtime/guest.h"
 #include "../runtime/memory.h"
+#include "../runtime/win32.h"
 #include "../platform/ab_phase.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include <iterator>
@@ -439,6 +441,12 @@ struct FxEffect {
     uint32_t guest_technique = 0;
     uint32_t pool = 0; // the ID3DXEffectPool object it was created with
     uint32_t self = 0; // its COM object id
+    struct SavedRs {
+        uint8_t rs;
+        uint8_t set;
+        uint32_t value;
+    };
+    std::vector<SavedRs> saved_rs;
     // Lookups the per-draw path makes, built on first use: parameter index by
     // name, and for each program (by code key) the parameter behind each of
     // its constant table entries (-1: none).
@@ -455,6 +463,9 @@ struct FxEffect {
         // stay valid, and every later bind is one lookup instead of three.
         const std::vector<struct CtabConst> *table = nullptr;
         std::vector<int32_t> *resolved = nullptr;
+        // The shader's embedded PRES preshader, if any, and its resolved input indices.
+        const struct ShaderPres *pres = nullptr;
+        std::vector<int32_t> *pres_resolved = nullptr;
         // The device's state version after this program's last bind: while it is unchanged,
         // its samplers' fixed states are still in place (bind_constants).
         uint64_t state_version = 0;
@@ -1066,9 +1077,18 @@ static uint32_t sampler_texture(FxEffect &fx, const FxParam &sampler) {
 struct D9Pipeline;
 static void apply_state(FxEffect &fx, D9Pipeline &pl, const FxState &s, uint32_t sampler_stage);
 
+struct ShaderPres {
+    std::vector<uint8_t> blob;
+    uint64_t key = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> ranges; // (start_reg, reg_count) from PRSI
+};
+static const ShaderPres &shader_pres_of(const std::vector<uint8_t> &code, uint64_t key);
+static bool pres_run(FxEffect &fx, D9Pipeline &pl, const std::vector<uint8_t> &b, uint64_t key,
+                     double *out, uint32_t out_cap, uint8_t *out_written);
+
 static uint32_t bind_constants(FxEffect &fx, const std::vector<uint8_t> &code, float (*reg)[4],
                                uint32_t limit, D9Pipeline &pl, uint32_t *missing, uint64_t key,
-                               uint64_t &serial) {
+                               uint64_t &serial, bool run_pres = true) {
     uint32_t bound = 0;
     bool wrote = false; // any register written by this call
     if (!key)
@@ -1076,7 +1096,7 @@ static uint32_t bind_constants(FxEffect &fx, const std::vector<uint8_t> &code, f
     // The program's record, from the last two bound before a lookup by key.
     // The earlier phase of an in-run A/B (PRESHADER) looks it up every time.
     FxEffect::ConstBind *found = nullptr;
-    const bool cached = !recomp_ab::old(recomp_ab::PRESHADER);
+    const bool cached = run_pres && !recomp_ab::old(recomp_ab::PRESHADER);
     if (cached)
         for (const FxEffect::ConstLast &e : fx.const_last)
             if (e.bind && e.key == key)
@@ -1199,6 +1219,47 @@ static uint32_t bind_constants(FxEffect &fx, const std::vector<uint8_t> &code, f
                     reg[c.index + r][k] = k < per ? get(r * per + k) : 0.0f;
         }
     }
+    // Evaluate shader-embedded PRES preshaders (0x46580201) into their PRSI register ranges.
+    if (run_pres) {
+        if (!last.pres) {
+            last.pres = &shader_pres_of(code, key);
+            if (!last.pres->blob.empty())
+                last.pres_resolved = &fx.ctab_params[last.pres->key];
+        }
+        if (!last.pres->blob.empty()) {
+            bool need = !intact || !last.pres_resolved || last.pres_resolved->empty();
+            if (!need) {
+                for (int32_t pi : *last.pres_resolved) {
+                    if (pi >= 0 && fx.params[(size_t)pi].stamp > since) {
+                        need = true;
+                        break;
+                    }
+                }
+            }
+            if (need) {
+                double pres_out[1024] = {};
+                uint8_t pres_wr[1024] = {};
+                const uint32_t cap = std::min<uint32_t>(limit * 4u, 1024u);
+                if (pres_run(fx, pl, last.pres->blob, last.pres->key, pres_out, cap, pres_wr)) {
+                    wrote = true;
+                    if (!last.pres->ranges.empty()) {
+                        for (const auto &rg : last.pres->ranges) {
+                            for (uint32_t r = rg.first; r < rg.first + rg.second && r < limit;
+                                 ++r) {
+                                for (uint32_t k = 0; k < 4; ++k)
+                                    reg[r][k] = (float)pres_out[r * 4u + k];
+                                ++bound;
+                            }
+                        }
+                    } else {
+                        for (uint32_t o = 0; o < cap; ++o)
+                            if (pres_wr[o])
+                                reg[o / 4u][o % 4u] = (float)pres_out[o];
+                    }
+                }
+            }
+        }
+    }
     // A bind that wrote no register leaves the registers, and so their serial,
     // as they were: a host matching draws by serial (HostD9Draw) then reuses
     // its copy. Unknown (0) registers take a fresh serial so later binds can
@@ -1233,9 +1294,51 @@ static uint32_t pres_find(const std::vector<uint8_t> &b, uint32_t fourcc, size_t
     return 0;
 }
 
-static bool pres_eval(FxEffect &fx, D9Pipeline &pl, const std::vector<uint8_t> &b, float *result,
-                      uint64_t key) {
-    if (b.size() < 8 || rd32_le(b.data()) != 0x46580200u)
+static ShaderPres shader_pres_parse(const std::vector<uint8_t> &code) {
+    ShaderPres sp;
+    size_t pos = 4;
+    while (pos + 8 <= code.size()) {
+        uint32_t tok = rd32_le(code.data() + pos);
+        if ((tok & 0xffffu) != 0xfffeu)
+            break;
+        uint32_t words = (tok >> 16) & 0x7fffu;
+        if (pos + 4 + 4u * words > code.size())
+            break;
+        if (words >= 2 && rd32_le(code.data() + pos + 4) == 0x53455250u /* 'PRES' */) {
+            sp.blob.assign(code.begin() + (ptrdiff_t)(pos + 8),
+                           code.begin() + (ptrdiff_t)(pos + 4 + 4u * words));
+            sp.key = d9sh::code_key(sp.blob.data(), sp.blob.size());
+            size_t prsi_at = 0;
+            uint32_t prsi_words = pres_find(sp.blob, 0x49535250u /* 'PRSI' */, &prsi_at);
+            if (prsi_words >= 7) {
+                uint32_t nranges = rd32_le(sp.blob.data() + prsi_at + 24);
+                for (uint32_t r = 0; r < nranges && 7 + 2u * r + 2 <= prsi_words; ++r) {
+                    uint32_t start = rd32_le(sp.blob.data() + prsi_at + 28 + 8u * r);
+                    uint32_t count = rd32_le(sp.blob.data() + prsi_at + 32 + 8u * r);
+                    sp.ranges.emplace_back(start, count);
+                }
+            }
+            break;
+        }
+        pos += 4 + 4u * words;
+    }
+    return sp;
+}
+
+static const ShaderPres &shader_pres_of(const std::vector<uint8_t> &code, uint64_t key) {
+    static auto *cache = new std::unordered_map<uint64_t, ShaderPres>();
+    if (!key)
+        key = d9sh::code_key(code.data(), code.size());
+    auto it = cache->find(key);
+    if (it != cache->end())
+        return it->second;
+    return (*cache)[key] = shader_pres_parse(code);
+}
+
+static bool pres_run(FxEffect &fx, D9Pipeline &pl, const std::vector<uint8_t> &b, uint64_t key,
+                     double *out, uint32_t out_cap, uint8_t *out_written) {
+    uint32_t ver = b.size() >= 8 ? rd32_le(b.data()) : 0;
+    if (ver != 0x46580200u && ver != 0x46580201u)
         return false;
     // The literal table and code location, found once per preshader.
     struct Parsed {
@@ -1272,8 +1375,8 @@ static bool pres_eval(FxEffect &fx, D9Pipeline &pl, const std::vector<uint8_t> &
     static float in[256][4];
     uint32_t missing = 0;
     uint64_t fresh = 0; // `in` is shared by every preshader: always write it whole
-    bind_constants(fx, b, in, 256, pl, &missing, key, fresh);
-    double out[64] = {}, temp[64] = {};
+    bind_constants(fx, b, in, 256, pl, &missing, key, fresh, false);
+    double temp[256] = {};
     const uint8_t *w = b.data() + code_at;
     size_t nw = code_words, pc = 0;
     auto word = [&](bool &ok) -> uint32_t {
@@ -1294,9 +1397,9 @@ static bool pres_eval(FxEffect &fx, D9Pipeline &pl, const std::vector<uint8_t> &
         case 2:
             return o / 4 < 256 ? in[o / 4][o % 4] : 0.0;
         case 4:
-            return o < 64 ? out[o] : 0.0;
+            return o < out_cap ? out[o] : 0.0;
         case 7:
-            return o < 64 ? temp[o] : 0.0;
+            return o < 256 ? temp[o] : 0.0;
         default:
             return 0.0;
         }
@@ -1320,6 +1423,22 @@ static bool pres_eval(FxEffect &fx, D9Pipeline &pl, const std::vector<uint8_t> &
         if (!ok)
             return false;
         const Arg &dst = args[nin];
+        if (op == 0x500) { // dot: n components -> single scalar at dst.offset
+            double sum = 0.0;
+            for (uint32_t i = 0; i < n; ++i)
+                sum += get(args[0], scalar ? 0 : i) * get(args[1], i);
+            uint32_t o = dst.offset;
+            if (dst.table == 4 && o < out_cap) {
+                out[o] = sum;
+                if (out_written)
+                    out_written[o] = 1;
+            } else if (dst.table == 7 && o < 256) {
+                temp[o] = sum;
+            } else {
+                return false;
+            }
+            continue;
+        }
         for (uint32_t i = 0; i < n; ++i) {
             auto x = [&](uint32_t a) { return get(args[a], (scalar && a == 0) ? 0 : i); };
             double v;
@@ -1329,7 +1448,20 @@ static bool pres_eval(FxEffect &fx, D9Pipeline &pl, const std::vector<uint8_t> &
                 break; // mov
             case 0x101:
                 v = -x(0);
-                break; // neg
+                break;    // neg
+            case 0x103: { // rcp
+                double a = x(0);
+                v = a != 0.0 ? 1.0 / a : 0.0;
+                break;
+            }
+            case 0x105:
+                v = exp2(x(0));
+                break;    // exp (base 2)
+            case 0x107: { // rsq
+                double a = fabs(x(0));
+                v = a > 0.0 ? 1.0 / sqrt(a) : 0.0;
+                break;
+            }
             case 0x200:
                 v = std::min(x(0), x(1));
                 break; // min
@@ -1358,22 +1490,31 @@ static bool pres_eval(FxEffect &fx, D9Pipeline &pl, const std::vector<uint8_t> &
                 v = x(0) != 0.0 ? x(1) : x(2);
                 break; // movc
             default: {
-                char key[48];
-                snprintf(key, sizeof key, "d3dx9.pres.%03x", op);
-                log_once(key, "d3dx9: preshader opcode %03x is not evaluated", op);
+                char key_buf[48];
+                snprintf(key_buf, sizeof key_buf, "d3dx9.pres.%03x", op);
+                log_once(key_buf, "d3dx9: preshader opcode %03x is not evaluated", op);
                 return false;
             }
             }
             uint32_t o = dst.offset + i;
-            if (dst.table == 4 && o < 64)
+            if (dst.table == 4 && o < out_cap) {
                 out[o] = v;
-            else if (dst.table == 7 && o < 64)
+                if (out_written)
+                    out_written[o] = 1;
+            } else if (dst.table == 7 && o < 256) {
                 temp[o] = v;
-            else
+            } else {
                 return false;
+            }
         }
     }
-    if (!ok)
+    return ok;
+}
+
+static bool pres_eval(FxEffect &fx, D9Pipeline &pl, const std::vector<uint8_t> &b, float *result,
+                      uint64_t key) {
+    double out[64] = {};
+    if (!pres_run(fx, pl, b, key, out, 64, nullptr))
         return false;
     *result = (float)out[0];
     return true;
@@ -2100,6 +2241,40 @@ void Fx_FindNextValidTechnique(X86 *c) {
 void Fx_IsParameterUsed(X86 *c) {
     set_eax(c, 1);
 }
+static void fx_save_states(FxEffect &fx, uint32_t flags) {
+    fx.saved_rs.clear();
+    if ((flags & 1u) != 0 || fx.technique >= fx.techniques.size()) // D3DXFX_DONOTSAVESTATE
+        return;
+    D9Pipeline &pl = d9_pipeline(fx.device);
+    uint64_t seen[4] = {};
+    for (const FxPass &pass : fx.techniques[fx.technique].passes) {
+        for (const FxState &s : pass.states) {
+            if (s.t.cls == FXC_OBJECT || s.op >= 103)
+                continue;
+            uint8_t rs = kFxRenderState[s.op];
+            if (seen[rs >> 6] & (1ull << (rs & 63)))
+                continue;
+            seen[rs >> 6] |= 1ull << (rs & 63);
+            fx.saved_rs.push_back({rs, (uint8_t)pl.rs_set[rs], pl.rs[rs]});
+        }
+    }
+}
+static void fx_restore_states(FxEffect &fx) {
+    if (fx.saved_rs.empty())
+        return;
+    D9Pipeline &pl = d9_pipeline(fx.device);
+    bool changed = false;
+    for (const FxEffect::SavedRs &e : fx.saved_rs) {
+        if (pl.rs[e.rs] != e.value || pl.rs_set[e.rs] != (e.set != 0)) {
+            pl.rs[e.rs] = e.value;
+            pl.rs_set[e.rs] = e.set != 0;
+            changed = true;
+        }
+    }
+    fx.saved_rs.clear();
+    if (changed)
+        pl.states_changed();
+}
 // (this, pPasses, Flags)
 void Fx_Begin(X86 *c) {
     FxEffect *fx = this_fx(c);
@@ -2113,6 +2288,7 @@ void Fx_Begin(X86 *c) {
                      : 0;
     if (out)
         wr32(out, n);
+    fx_save_states(*fx, arg(c, 2));
     fx->pass = 0xffffffffu;
     com_ret(c, D3D_OKX);
 }
@@ -2131,8 +2307,10 @@ static bool fx_begin_pre(X86 *c) {
     return true;
 }
 static void fx_begin_deferred(X86 *c) {
-    if (FxEffect *fx = this_fx(c))
+    if (FxEffect *fx = this_fx(c)) {
+        fx_save_states(*fx, arg(c, 2));
         fx->pass = 0xffffffffu;
+    }
     com_ret(c, D3D_OKX);
 }
 
@@ -2159,7 +2337,11 @@ void Fx_EndPass(X86 *c) {
     com_ret(c, D3D_OKX);
 }
 void Fx_End(X86 *c) {
-    Fx_EndPass(c);
+    if (FxEffect *fx = this_fx(c)) {
+        fx_restore_states(*fx);
+        fx->pass = 0xffffffffu;
+    }
+    com_ret(c, D3D_OKX);
 }
 void Fx_OnLostDevice(X86 *c) {
     com_ret(c, D3D_OKX);
@@ -2439,11 +2621,39 @@ void X_D3DXCreateEffectFromResourceA(X86 *c) {
         snprintf(name, sizeof name, "#%u", resource);
     fx.resource = name;
     uint32_t addr = 0, size = 0;
-    if (!find_rcdata(module, resource, &addr, &size)) {
+    std::vector<uint8_t> disk_fx;
+    if (resource > 0xffffu && strchr(name, '/') == nullptr && strchr(name, '\\') == nullptr &&
+        strstr(name, "..") == nullptr && !win32_game_dir().empty()) {
+        std::string ext_path = win32_game_dir() + "/" + name;
+        if (FILE *fp = fopen(ext_path.c_str(), "rb")) {
+            if (fseek(fp, 0, SEEK_END) == 0) {
+                long fsz = ftell(fp);
+                if (fsz > 0 && fsz < 16 * 1024 * 1024 && fseek(fp, 0, SEEK_SET) == 0) {
+                    disk_fx.resize((size_t)fsz);
+                    if (fread(disk_fx.data(), 1, disk_fx.size(), fp) != disk_fx.size())
+                        disk_fx.clear();
+                }
+            }
+            fclose(fp);
+        }
+    }
+    bool parsed = false;
+    if (!disk_fx.empty()) {
+        if (!fx_parse(disk_fx.data(), (uint32_t)disk_fx.size(), fx)) {
+            LOGW("d3dx9: effect %s: external file (%zu bytes) did not parse as fx_2_0", name,
+                 disk_fx.size());
+        } else {
+            LOGW("d3dx9: effect %s: loaded %zu bytes from game directory", name, disk_fx.size());
+            parsed = true;
+        }
+    } else if (!find_rcdata(module, resource, &addr, &size)) {
         LOGW("d3dx9: effect %s: no RCDATA resource of that name in module %08x", name, module);
     } else if (!fx_parse(gm_ptr(addr), size, fx)) {
         LOGW("d3dx9: effect %s: %u bytes did not parse as fx_2_0", name, size);
     } else {
+        parsed = true;
+    }
+    if (parsed) {
         size_t passes = 0, shaders = 0;
         for (const FxTechnique &t : fx.techniques)
             for (const FxPass &p : t.passes) {

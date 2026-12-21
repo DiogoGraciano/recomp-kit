@@ -1147,6 +1147,7 @@ class VkRenderer final : public D9Backend {
         vkCmdBlitImage(cur_->cb, st->image, VK_IMAGE_LAYOUT_GENERAL, dt->image,
                        VK_IMAGE_LAYOUT_GENERAL, 1, &b,
                        linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        barrier_after_transfer();
     }
 
     // ---- present -----------------------------------------------------------
@@ -1289,7 +1290,11 @@ class VkRenderer final : public D9Backend {
             depth ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
                   : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
             0, levels, 0, layers};
-        b.dstAccessMask = 0;
+        b.dstAccessMask =
+            depth ? (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT)
+                  : (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
         vkCmdPipelineBarrier(cur_->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
         return true;
@@ -1306,6 +1311,7 @@ class VkRenderer final : public D9Backend {
             VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers};
             vkCmdClearColorImage(cur_->cb, image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
         }
+        barrier_after_transfer();
     }
     VkImageAspectFlags aspect(const Tex &t, bool sampling) const {
         if (!t.depth)
@@ -1416,6 +1422,7 @@ class VkRenderer final : public D9Backend {
             c.imageExtent.height = std::max<uint32_t>(std::max<uint32_t>(t.height >> level, 1), 1);
         }
         vkCmdCopyBufferToImage(cur_->cb, s.buffer, t.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        barrier_after_transfer();
     }
 
     // Waits for everything recorded, then copies one face and level out.
@@ -1818,12 +1825,49 @@ class VkRenderer final : public D9Backend {
             return;
         end_query_slot();
         vkCmdEndRendering(cur_->cb);
+        barrier_after_pass();
         in_pass_ = false;
         memset(&pass_target_, 0, sizeof pass_target_);
         for (auto &c : pass_color_)
             c = nullptr;
         pass_depth_tex_ = nullptr;
         pass_depth_view_ = VK_NULL_HANDLE;
+    }
+    void barrier_after_pass() {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask =
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        mb.dstAccessMask =
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cur_->cb,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    void barrier_after_transfer() {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cur_->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &mb, 0, nullptr, 0, nullptr);
     }
     // A depth buffer of the pass's size and sample count, for a pass whose
     // depth buffer does not match.
@@ -2314,10 +2358,17 @@ class VkRenderer final : public D9Backend {
         if (p.view)
             return p.view;
         const uint32_t layers = cube ? 6 : 1;
+        bool pass = in_pass_;
+        HostD9Target saved = pass_target_;
+        if (pass)
+            end_pass();
         if (!make_image(1, 1, 1, layers, VK_FORMAT_B8G8R8A8_UNORM,
                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1, cube,
-                        &p.image, &p.memory))
+                        &p.image, &p.memory)) {
+            if (pass)
+                begin_pass(saved, false, nullptr, false, 0, false, 0);
             return VK_NULL_HANDLE;
+        }
         p.view = raw_view(p.image, cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D,
                           VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers);
         const uint8_t black[4] = {0, 0, 0, 255};
@@ -2328,14 +2379,11 @@ class VkRenderer final : public D9Backend {
             c.bufferOffset = s.offset;
             c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, f, 1};
             c.imageExtent = {1, 1, 1};
-            bool pass = in_pass_;
-            HostD9Target saved = pass_target_;
-            if (pass)
-                end_pass();
             vkCmdCopyBufferToImage(cur_->cb, s.buffer, p.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-            if (pass)
-                begin_pass(saved, false, nullptr, false, 0, false, 0);
         }
+        barrier_after_transfer();
+        if (pass)
+            begin_pass(saved, false, nullptr, false, 0, false, 0);
         return p.view;
     }
     // A depth texture at the far plane: every shadow lookup passes.
@@ -2343,20 +2391,24 @@ class VkRenderer final : public D9Backend {
         Placeholder &p = far_depth_;
         if (p.view)
             return p.view;
-        if (!make_image(1, 1, 1, 1, depth_format_,
-                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1, false,
-                        &p.image, &p.memory))
-            return VK_NULL_HANDLE;
-        p.view = raw_view(p.image, VK_IMAGE_VIEW_TYPE_2D, depth_format_, VK_IMAGE_ASPECT_DEPTH_BIT,
-                          0, 1, 0, 1);
         bool pass = in_pass_;
         HostD9Target saved = pass_target_;
         if (pass)
             end_pass();
+        if (!make_image(1, 1, 1, 1, depth_format_,
+                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1, false,
+                        &p.image, &p.memory)) {
+            if (pass)
+                begin_pass(saved, false, nullptr, false, 0, false, 0);
+            return VK_NULL_HANDLE;
+        }
+        p.view = raw_view(p.image, VK_IMAGE_VIEW_TYPE_2D, depth_format_, VK_IMAGE_ASPECT_DEPTH_BIT,
+                          0, 1, 0, 1);
         VkClearDepthStencilValue v{1.0f, 0};
         VkImageSubresourceRange r{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0,
                                   1};
         vkCmdClearDepthStencilImage(cur_->cb, p.image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+        barrier_after_transfer();
         if (pass)
             begin_pass(saved, false, nullptr, false, 0, false, 0);
         return p.view;
@@ -2479,6 +2531,7 @@ class VkRenderer final : public D9Backend {
         c.extent = {w, h, 1};
         vkCmdCopyImage(cur_->cb, t.image, VK_IMAGE_LAYOUT_GENERAL, kept_.image,
                        VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        barrier_after_transfer();
     }
 
     void probe_dump() {
