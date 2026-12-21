@@ -31,6 +31,9 @@ typedef struct HostD9TextureDesc {
 // Non-zero when a GPU renderer is running and takes the device's draws.
 int host_d9_active(void);
 
+// Overrides world texture filtering: 0=original, 1=trilinear, 2=4x, 3=8x, 4=16x anisotropic.
+void host_d9_set_filtering(int mode);
+
 // (Re)creates the mirror; contents are undefined until uploaded or drawn.
 void host_d9_texture_define(const HostD9TextureDesc *desc);
 void host_d9_texture_drop(uint32_t id);

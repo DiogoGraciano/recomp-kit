@@ -7,6 +7,7 @@
 HOST_D9_DEFAULT int host_d9_active(void) {
     return 0;
 }
+HOST_D9_DEFAULT void host_d9_set_filtering(int) {}
 HOST_D9_DEFAULT void host_d9_texture_define(const HostD9TextureDesc *) {}
 HOST_D9_DEFAULT void host_d9_texture_drop(uint32_t) {}
 HOST_D9_DEFAULT void host_d9_texture_upload(uint32_t, uint32_t, uint32_t, const uint8_t *,

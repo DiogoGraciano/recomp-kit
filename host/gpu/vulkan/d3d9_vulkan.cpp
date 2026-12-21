@@ -41,6 +41,7 @@
 #include <vector>
 
 bool log_once(const char *key, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+extern "C" int host_d9_filtering(void);
 
 namespace {
 
@@ -2415,7 +2416,8 @@ class VkRenderer final : public D9Backend {
         static const uint32_t none[14] = {0, 1, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0};
         if (!st)
             st = none;
-        uint64_t key = fnv(st, 14 * sizeof(uint32_t));
+        const int filt = std::max(0, std::min(4, host_d9_filtering()));
+        uint64_t key = mix(fnv(st, 14 * sizeof(uint32_t)), (uint64_t)filt);
         auto it = samplers_.find(key);
         if (it != samplers_.end())
             return it->second;
@@ -2426,14 +2428,27 @@ class VkRenderer final : public D9Backend {
         sc.magFilter = st[5] >= 2 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         sc.minFilter = st[6] >= 2 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         sc.mipmapMode = st[7] == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        float lod_bias = 0.0f;
+        memcpy(&lod_bias, &st[8], 4);
+        if (std::isfinite(lod_bias)) {
+            const float lim = props_.limits.maxSamplerLodBias;
+            sc.mipLodBias = std::max(-lim, std::min(lim, lod_bias));
+        }
         sc.minLod = (float)st[9];
         sc.maxLod = st[7] == 0 ? sc.minLod + 0.25f
                                : VK_LOD_CLAMP_NONE; // no mip filter: level MAXMIPLEVEL only
-        if (anisotropy_ && (st[6] == 3 || st[5] == 3)) {
+        const bool upgrade_mip = st != none && st[7] != 0 && (st[5] >= 2 || st[6] >= 2);
+        if (upgrade_mip && filt >= 1)
+            sc.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        const bool game_aniso_on = (st[6] == 3 || st[5] == 3);
+        if (anisotropy_ && (game_aniso_on || (upgrade_mip && filt >= 2))) {
+            const float game_aniso =
+                game_aniso_on ? (float)std::min<uint32_t>(16, std::max<uint32_t>(1, st[10])) : 1.0f;
+            const float want = filt == 2 ? 4.0f : filt == 3 ? 8.0f : filt == 4 ? 16.0f : 1.0f;
             sc.anisotropyEnable = VK_TRUE;
             sc.maxAnisotropy =
                 std::max(1.0f, std::min<float>(props_.limits.maxSamplerAnisotropy,
-                                               (float)std::min<uint32_t>(16, st[10])));
+                                               std::max(game_aniso, upgrade_mip ? want : 1.0f)));
         }
         uint32_t border = st[4];
         sc.borderColor = (border >> 24) < 128  ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK

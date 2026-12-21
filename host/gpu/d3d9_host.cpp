@@ -29,11 +29,15 @@ namespace {
 // The presenter frame the Op::Present being executed stages into (main thread only):
 // set around the backend's present and taken by it (host_d9_take_stage).
 void *g_stage = nullptr;
+std::atomic<int> g_filtering{3};
 } // namespace
 void *host_d9_take_stage() {
     void *h = g_stage;
     g_stage = nullptr;
     return h;
+}
+extern "C" int host_d9_filtering(void) {
+    return g_filtering.load(std::memory_order_relaxed);
 }
 
 #include <algorithm>
@@ -768,6 +772,9 @@ void RenderThread::execute_pooled(Batch &b) {
 
 int host_d9_active(void) {
     return backend() != nullptr;
+}
+void host_d9_set_filtering(int mode) {
+    g_filtering.store(std::clamp(mode, 0, 4), std::memory_order_relaxed);
 }
 void host_d9_shader_created(const uint8_t *bytes, uint32_t size, uint64_t key, int pixel) {
     RenderThread *t = render_thread();

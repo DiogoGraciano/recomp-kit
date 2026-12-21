@@ -1558,6 +1558,14 @@ void pump() {
     // and a mod callback dispatched from here is serialised against every
     // other guest thread, which is the whole point.
     deliver_pending_input();
+    {
+        static int last_filtering = -1;
+        const int filt = mods_display_filtering();
+        if (filt != last_filtering) {
+            last_filtering = filt;
+            host_d9_set_filtering(filt);
+        }
+    }
     apply_window_mode();
     apply_mode_change();
     service(0.0);
