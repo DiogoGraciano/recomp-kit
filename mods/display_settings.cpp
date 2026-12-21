@@ -15,6 +15,7 @@ const char *keys[] = {"rendering",        "ui_scale",    "wide_view",           
                       "classic_mode",     "frame_limit", "performance_overlay", "hd_textures",
                       "texture_filtering"};
 int desired[DISPLAY_ROW_COUNT] = {0, 0, 1, 0, 0, 0, 0, 1, 3};
+int startup_window_override = -1;
 std::atomic<int> classic{0}, scale{0}, wide{1}, fps{0}, overlay{0}, textures{1}, filtering{3};
 int scene_w = 0, scene_h = 0; // guest baton only
 // -1 not reported (no renderer), 0 empty, 1 replacement textures, 2 terrain detail only
@@ -39,6 +40,7 @@ void mods_display_reset() {
     desired[DISPLAY_FPS] = desired[DISPLAY_OVERLAY] = 0;
     desired[DISPLAY_TEXTURES] = 1;
     desired[DISPLAY_FILTERING] = 3;
+    startup_window_override = -1;
     textures = 1;
     filtering = 3;
     pack_contents = -1;
@@ -60,6 +62,11 @@ void mods_display_default_overlay(int mode) {
     if (initialized)
         return;
     desired[DISPLAY_OVERLAY] = std::clamp(mode, 0, 2);
+}
+void mods_display_override_window(int mode) {
+    startup_window_override = std::clamp(mode, 0, 2);
+    desired[DISPLAY_WINDOW] = startup_window_override;
+    host_display_request_window(startup_window_override);
 }
 namespace {
 #ifdef POPM_TESTING
@@ -104,6 +111,8 @@ void mods_display_init() {
     apply_transition();
     textures = desired[DISPLAY_TEXTURES];
     filtering = desired[DISPLAY_FILTERING];
+    if (startup_window_override >= 0)
+        desired[DISPLAY_WINDOW] = startup_window_override;
     host_display_request_window(desired[3]);
 }
 // Host controls work without game metadata. Renderer and native Options rows

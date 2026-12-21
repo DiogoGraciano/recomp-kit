@@ -30,6 +30,7 @@ struct DisplayMode {
 void mods_display_init();
 void mods_display_live_defaults();
 void mods_display_default_overlay(int mode);
+void mods_display_override_window(int mode);
 void mods_display_reset();
 bool mods_display_row_applies(DisplayRow row);
 int mods_display_value(DisplayRow row);

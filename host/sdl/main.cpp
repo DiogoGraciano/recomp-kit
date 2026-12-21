@@ -67,6 +67,7 @@
 #include <string.h>
 
 #include <atomic>
+#include <cctype>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -1813,6 +1814,11 @@ int web_main(int argc, char **argv) {
     host_present_set_device(g_gpu.get());
     mods_display_live_defaults();
     mods_display_default_overlay(platform_ui_default_overlay());
+    if (window_flag >= 0) {
+        static const char *const mode_names[] = {"windowed", "borderless", "fullscreen"};
+        fprintf(stderr, "[host] startup window mode: %s\n", mode_names[window_flag]);
+        mods_display_override_window(window_flag);
+    }
     mods_display_load_modes(classic_modes_path().c_str());
     host_present_on_mode_change(on_mode_change);
     host_input_set_notify(dinput_host_input_changed);
@@ -1853,6 +1859,7 @@ int main(int argc, char **argv) {
     // packaged build can be checked on a machine with neither a display nor
     // the game.
     const char *exe_flag = nullptr;
+    int window_flag = -1;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--version") == 0) {
             printf(RECOMP_APP_NAME " %s (%s)\n", POP_RECOMP_VERSION, gpu::default_backend_name());
@@ -1868,12 +1875,34 @@ int main(int argc, char **argv) {
             exe_flag = argv[++i];
         else if (strncmp(argv[i], "--exe=", 6) == 0)
             exe_flag = argv[i] + 6;
+        else if (strcmp(argv[i], "--windowed") == 0)
+            window_flag = 0;
+        else if (strcmp(argv[i], "--borderless") == 0)
+            window_flag = 1;
+        else if (strcmp(argv[i], "--fullscreen") == 0)
+            window_flag = 2;
         else if (strcmp(argv[i], "--launcher") == 0)
             continue; // launcher::requested reads it
         else {
             fprintf(stderr, "usage: " RECOMP_APP_NAME " [--exe <" RECOMP_EXECUTABLE
-                            ">] [--launcher] [--version] [--probe-layout]\n");
+                            ">] [--fullscreen|--borderless|--windowed] [--launcher] [--version] "
+                            "[--probe-layout]\n");
             return 2;
+        }
+    }
+    if (window_flag < 0) {
+        if (const char *wm = recomp_env("WINDOW_MODE"); wm && *wm) {
+            std::string mode;
+            for (const char *p = wm; *p; ++p)
+                mode.push_back(char(std::tolower(static_cast<unsigned char>(*p))));
+            if (mode == "windowed" || mode == "0")
+                window_flag = 0;
+            else if (mode == "borderless" || mode == "1")
+                window_flag = 1;
+            else if (mode == "fullscreen" || mode == "2")
+                window_flag = 2;
+            else
+                fprintf(stderr, "[host] ignoring unknown RECOMP_WINDOW_MODE=%s\n", wm);
         }
     }
     std::string game_error;
@@ -2027,6 +2056,11 @@ int main(int argc, char **argv) {
                     "the window edge to resize.\n");
     mods_display_live_defaults();
     mods_display_default_overlay(platform_ui_default_overlay());
+    if (window_flag >= 0) {
+        static const char *const mode_names[] = {"windowed", "borderless", "fullscreen"};
+        fprintf(stderr, "[host] startup window mode: %s\n", mode_names[window_flag]);
+        mods_display_override_window(window_flag);
+    }
     mods_display_load_modes(classic_modes_path().c_str());
     host_present_on_mode_change(on_mode_change);
     // Every change to the input state wakes the guest's DirectInput threads,
@@ -2046,6 +2080,8 @@ int main(int argc, char **argv) {
 
     SDL_ShowWindow(g_window);
     SDL_RaiseWindow(g_window);
+    if (window_flag >= 0)
+        apply_window_mode();
     SDL_PumpEvents();
     int bw, bh, dw, dh;
     window_sizes(&bw, &bh, &dw, &dh);
