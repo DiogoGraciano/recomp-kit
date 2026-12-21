@@ -626,6 +626,16 @@ const std::vector<SectionInfo> &loader_sections() {
 const std::string &loader_exe_path() {
     return g_exe_path;
 }
+extern "C" const char *recomp_game_dir(void) {
+    static std::string dir;
+    static std::string cached_exe;
+    if (g_exe_path != cached_exe) {
+        cached_exe = g_exe_path;
+        size_t slash = cached_exe.find_last_of("/\\");
+        dir = slash == std::string::npos ? "." : cached_exe.substr(0, slash);
+    }
+    return dir.c_str();
+}
 uint32_t loader_iat_patched() {
     return g_iat_patched;
 }

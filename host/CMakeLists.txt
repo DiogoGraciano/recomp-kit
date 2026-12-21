@@ -213,6 +213,7 @@ if(TARGET recomp_gen)
   if(NOT IOS AND NOT ANDROID)
   pop_host(pop_headless GEN
     SOURCES ${HOST}/headless_main.cpp ${HOST}/page_overlay.cpp ${POP_AUDIO_SOURCES}
+            $<TARGET_OBJECTS:recomp_miniz>
     LIBS ${POP_CORE_LIBS}
     FRAMEWORKS ${FW_FOUNDATION})
   pop_link_sdl(pop_headless)
@@ -224,6 +225,7 @@ if(TARGET recomp_gen)
     SOURCES ${HOST}/smoke_main.cpp ${HOST}/script.cpp ${HOST}/input.cpp ${HOST}/input_gate.cpp
             ${HOST}/input_touch.cpp ${HOST}/controls/vpad_host_api.cpp ${HOST}/sdl/keymap.cpp
             ${HOST}/page_overlay.cpp ${POP_PRESENT_SOURCES} ${HOST}/audio_math.cpp
+            $<TARGET_OBJECTS:recomp_miniz>
     LIBS ${POP_CORE_LIBS}
     FRAMEWORKS ${FW_FOUNDATION} ${FW_METAL})
   pop_link_sdl(pop_smoke)

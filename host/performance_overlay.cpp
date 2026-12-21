@@ -38,8 +38,16 @@ struct Canvas {
 } // namespace
 
 PerformanceOverlay::~PerformanceOverlay() {
+    release();
+}
+
+void PerformanceOverlay::release() {
     if (device_ && texture_)
         device_->destroy(texture_);
+    texture_ = {};
+    texture_h_ = 0;
+    device_ = nullptr;
+    refreshed_ = -1;
 }
 
 // Rasterize a pacing snapshot into the overlay texture. The graph uses a fixed

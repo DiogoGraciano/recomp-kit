@@ -1418,6 +1418,9 @@ void u_GetKeyState(X86 *c) {
     uint32_t vk = arg(c, 0);
     set_eax(c, vk < 256 && g_key_state[vk] ? 0xff80 : 0);
 }
+extern "C" int recomp_host_key_down(uint32_t vk) {
+    return vk < 256 && (g_key_state[vk] & 0x80) != 0 ? 1 : 0;
+}
 void u_ShowCursor(X86 *c) {
     g_cursor_show += arg(c, 0) ? 1 : -1;
     set_eax(c, (uint32_t)g_cursor_show);

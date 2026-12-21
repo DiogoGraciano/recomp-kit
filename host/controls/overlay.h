@@ -94,6 +94,7 @@ ControlsView make_view(const Editor &e, const Screen &s);
 class Overlay {
   public:
     ~Overlay();
+    void release();
     // Re-rasterizes each layer whose revision or the drawable size changed,
     // then blends the layers and held knobs over `target`. Nothing while
     // !view.wanted.
@@ -113,7 +114,6 @@ class Overlay {
         bool built = false;
         uint64_t revision = 0;
     };
-    void release();
     void update_layer(gpu::Device *device, const ControlsView &view, int index, int w, int h);
     void update_knob(gpu::Device *device, double opacity);
     void blit(gpu::Device *device, gpu::CommandBuffer cb, gpu::Texture target, int w, int h);

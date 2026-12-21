@@ -1325,10 +1325,13 @@ extern "C" void host_present_stop() {
         s->cached_input = {};
         s->cached_ui = {};
         s->targets = {};
+        s->performance_overlay.release();
+        s->controls_overlay.release();
         if (s->device && s->chain) {
             s->device->destroy(s->chain);
             s->chain = {};
         }
+        s->device = nullptr;
     }
     if (!s->fake) {
         ddraw_set_present_callbacks(nullptr, nullptr);

@@ -59,6 +59,7 @@ std::condition_variable g_cv;      // the worker sleeps here when the ring is em
 std::condition_variable g_idle_cv; // a drain sleeps here
 std::atomic<bool> g_sleeping{false};
 std::atomic<bool> g_draining{false};
+std::atomic<bool> g_stopping{false};
 void (*g_drain_hook)() = nullptr;
 thread_local bool t_worker = false;
 
@@ -103,9 +104,14 @@ void worker_main() {
             for (int spin = 0; spin < 4000 && head == tail; ++spin)
                 tail = g_tail.load(std::memory_order_acquire);
             if (head == tail) {
+                if (g_stopping.load(std::memory_order_acquire))
+                    break;
                 std::unique_lock<std::mutex> lock(g_m);
                 g_sleeping.store(true, std::memory_order_seq_cst);
-                g_cv.wait(lock, [&] { return g_tail.load(std::memory_order_acquire) != head; });
+                g_cv.wait(lock, [&] {
+                    return g_stopping.load(std::memory_order_acquire) ||
+                           g_tail.load(std::memory_order_acquire) != head;
+                });
                 g_sleeping.store(false, std::memory_order_relaxed);
                 continue;
             }
@@ -243,4 +249,20 @@ bool imports_cs_drain() {
     if (g_drain_hook)
         g_drain_hook();
     return waited;
+}
+
+void imports_cs_shutdown() {
+    if (!g_worker)
+        return;
+    imports_cs_drain();
+    {
+        std::lock_guard<std::mutex> lock(g_m);
+        g_stopping.store(true, std::memory_order_seq_cst);
+        g_cv.notify_all();
+    }
+    if (g_worker->joinable())
+        g_worker->join();
+    delete g_worker;
+    g_worker = nullptr;
+    g_stopping.store(false, std::memory_order_relaxed);
 }

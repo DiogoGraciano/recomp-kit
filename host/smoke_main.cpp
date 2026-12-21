@@ -46,6 +46,7 @@
 #include "../dx/host_d9.h"
 #include "../runtime/display_seam.h"
 #include "../runtime/guest.h"
+#include "../runtime/imports_cs.h"
 #include "../runtime/loader.h"
 #include "../runtime/win32.h"
 #include "../runtime/gdi32_internal.h"
@@ -194,6 +195,7 @@ void write_dump(const char *name) {
     uint32_t space_w, space_h;
     pointer_space(&space_w, &space_h);
     char path[1024];
+    imports_cs_drain();
     if (recomp_env("D3D9_PROBE_DUMPS"))
         host_d9_probe_next_frame(name);
     // A Direct3D 9 device on the GPU presents no CPU pixels; read its frame back.
@@ -2645,6 +2647,11 @@ int main(int argc, char **argv) {
         }
         host_present_stop();
         report(stdout, false);
+        imports_cs_shutdown();
+        host_d9_shutdown();
+        D3DRenderer::setShared(nullptr);
+        delete g_renderer;
+        g_renderer = nullptr;
     }
 
     // The expectations, all of them, so one run says everything that is wrong

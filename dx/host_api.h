@@ -336,6 +336,8 @@ uint32_t host_pad_state(HostPadState *out);
 int host_pad_next_event(uint32_t after, HostPadEvent *out);
 /* Rumble request, 0..65535 each. Weak default: no-op. */
 void host_pad_rumble(uint16_t low, uint16_t high);
+/* Sets the radial stick deadzone (clamped 0.0..0.5). Weak default: no-op. */
+void host_pad_set_deadzone(float dz);
 /* Axis and button order for the DirectInput device (RECOMP_CONTROLS_NATIVE_*).
  * Weak defaults: the spec order. */
 const char *host_pad_native_axes(void);

@@ -11,6 +11,7 @@
 class PerformanceOverlay {
   public:
     ~PerformanceOverlay();
+    void release();
     // Blend the overlay onto `target` (drawable pixels `w` x `h`) inside `cb`.
     // `mode` 0 draws nothing, 1 the counters, 2 the counters and the graph.
     void draw(gpu::Device *device, gpu::CommandBuffer cb, gpu::Texture target, int w, int h,

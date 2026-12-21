@@ -1088,7 +1088,8 @@ static bool pres_run(FxEffect &fx, D9Pipeline &pl, const std::vector<uint8_t> &b
 
 static uint32_t bind_constants(FxEffect &fx, const std::vector<uint8_t> &code, float (*reg)[4],
                                uint32_t limit, D9Pipeline &pl, uint32_t *missing, uint64_t key,
-                               uint64_t &serial, bool run_pres = true) {
+                               uint64_t &serial, bool run_pres = true,
+                               uint32_t *bool_mask = nullptr) {
     uint32_t bound = 0;
     bool wrote = false; // any register written by this call
     if (!key)
@@ -1145,7 +1146,37 @@ static uint32_t bind_constants(FxEffect &fx, const std::vector<uint8_t> &code, f
             }
             continue;
         }
-        if (c.set != 2) // bool and int registers are not modelled yet
+        if (c.set == 0) { // D3DXRS_BOOL: pack into runtime b0..b15 mask
+            if (bool_mask && p && p->t.numeric()) {
+                const uint32_t slots = param_slots(*p);
+                const bool is_float = p->t.type == FXT_FLOAT;
+                const uint8_t *raw = p->value.data();
+                for (uint32_t r = 0; r < c.count && c.index + r < 16; ++r) {
+                    bool set = false;
+                    if (r < slots) {
+                        if (is_float) {
+                            float f = 0.0f;
+                            memcpy(&f, raw + 4 * r, 4);
+                            set = f != 0.0f;
+                        } else {
+                            int32_t v = 0;
+                            memcpy(&v, raw + 4 * r, 4);
+                            set = v != 0;
+                        }
+                    }
+                    const uint32_t bit = 1u << (c.index + r);
+                    if (set)
+                        *bool_mask |= bit;
+                    else
+                        *bool_mask &= ~bit;
+                }
+                ++bound;
+            } else if (!p) {
+                ++*missing;
+            }
+            continue;
+        }
+        if (c.set != 2) // int registers are not modelled yet
             continue;
         if (!p || !p->t.numeric()) {
             ++*missing;
@@ -1678,10 +1709,10 @@ static void apply_pass(FxEffect &fx) {
                 pl.sampler_tex[s.index] = fx.params[(size_t)s.tex_param].texture;
         }
     uint32_t missing = 0;
-    uint32_t bound =
-        bind_constants(fx, pl.vs.vec(), pl.vconst, 256, pl, &missing, pl.vs_key, pl.vconst_serial);
-    bound +=
-        bind_constants(fx, pl.ps.vec(), pl.pconst, 32, pl, &missing, pl.ps_key, pl.pconst_serial);
+    uint32_t bound = bind_constants(fx, pl.vs.vec(), pl.vconst, 256, pl, &missing, pl.vs_key,
+                                    pl.vconst_serial, true, &pl.vs_bool_mask);
+    bound += bind_constants(fx, pl.ps.vec(), pl.pconst, 32, pl, &missing, pl.ps_key,
+                            pl.pconst_serial, true, &pl.ps_bool_mask);
     pass.applied_version = pl.state_version;
     pass.applied_device = fx.device;
     static uint32_t reported = 0;

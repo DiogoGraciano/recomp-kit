@@ -318,11 +318,38 @@ struct Gen {
         }
         case R_CONSTBOOL: {
             auto it = p.bdefs.find(s.index);
-            if (it == p.bdefs.end()) {
-                fail("boolean constant b" + std::to_string(s.index) + " without defb");
-                return F4 + "(0.0)";
+            if (it != p.bdefs.end())
+                return it->second ? F4 + "(1.0)" : F4 + "(0.0)";
+            if (s.index < 16) {
+                if (p.pixel) {
+                    if (wgsl())
+                        snprintf(
+                            buf, sizeof buf,
+                            "select(vec4f(0.0), vec4f(1.0), ((u32(P.pad0) >> %uu) & 1u) != 0u)",
+                            s.index);
+                    else if (glsl())
+                        snprintf(buf, sizeof buf,
+                                 "(((P.pad0 >> %u) & 1) != 0 ? vec4(1.0) : vec4(0.0))", s.index);
+                    else
+                        snprintf(buf, sizeof buf,
+                                 "(((P.pad0 >> %u) & 1) != 0 ? float4(1.0) : float4(0.0))",
+                                 s.index);
+                    return buf;
+                }
+                if (glsl()) {
+                    snprintf(buf, sizeof buf,
+                             "(((P.bgra.y >> %u) & 1) != 0 ? vec4(1.0) : vec4(0.0))", s.index);
+                    return buf;
+                }
+                if (wgsl()) {
+                    snprintf(buf, sizeof buf,
+                             "select(vec4f(0.0), vec4f(1.0), ((u32(P.bgra.y) >> %uu) & 1u) != 0u)",
+                             s.index);
+                    return buf;
+                }
             }
-            return it->second ? F4 + "(1.0)" : F4 + "(0.0)";
+            fail("boolean constant b" + std::to_string(s.index) + " without defb");
+            return F4 + "(0.0)";
         }
         case R_LOOP:
             return F4 + (wgsl() ? "(f32(aL))" : "(float(aL))");

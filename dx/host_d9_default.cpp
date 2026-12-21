@@ -36,3 +36,4 @@ HOST_D9_DEFAULT int host_d9_query_result(uint32_t, uint32_t *) {
     return -1;
 }
 HOST_D9_DEFAULT void host_d9_query_drop(uint32_t) {}
+HOST_D9_DEFAULT void host_d9_shutdown(void) {}

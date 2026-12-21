@@ -535,15 +535,11 @@ D9_STUB(GetVertexDeclaration, 2)
 D9_STUB(GetVertexShaderConstantF, 4)
 D9_STUB(SetVertexShaderConstantI, 4)
 D9_STUB(GetVertexShaderConstantI, 4)
-D9_STUB(SetVertexShaderConstantB, 4)
-D9_STUB(GetVertexShaderConstantB, 4)
 D9_STUB(GetStreamSource, 5)
 D9_STUB(GetIndices, 2)
 D9_STUB(GetPixelShaderConstantF, 4)
 D9_STUB(SetPixelShaderConstantI, 4)
 D9_STUB(GetPixelShaderConstantI, 4)
-D9_STUB(SetPixelShaderConstantB, 4)
-D9_STUB(GetPixelShaderConstantB, 4)
 D9_STUB(DrawRectPatch, 4)
 D9_STUB(DrawTriPatch, 4)
 D9_STUB(DeletePatch, 2)
@@ -1563,7 +1559,7 @@ static GpuMirror &gpu_define(ComObj *o) {
 
 // Uploads every slot the game changed since the GPU last saw it.
 static void gpu_sync(ComObj *o) {
-    if (!o)
+    if (!o || o->d9_host_owned)
         return;
     GpuMirror &m = gpu_define(o);
     // Every draw syncs each bound texture; nearly always none of its slots changed.
@@ -2586,6 +2582,8 @@ static void gpu_draw(ComObj *dev, HostD9Draw &d) {
     d.pconst_count = std::min<uint32_t>(ps.max_const, 32);
     d.vconst_serial = pl.vconst_serial; // 0 (unknown) for writers that keep no serial
     d.pconst_serial = pl.pconst_serial;
+    d.vs_bool_mask = pl.vs_bool_mask;
+    d.ps_bool_mask = pl.ps_bool_mask;
     ComObj *decl = com_get(pl.declaration);
     if (!decl || decl->kind != K_D3D9DECL) {
         log_once("d3d9.gpu.nodecl", "d3d9: a draw with no vertex declaration is skipped");
@@ -3471,6 +3469,114 @@ void Dev_SetPixelShaderConstantF(X86 *c) {
         pl.pconst_serial = d9_const_serial();
     }
     com_ret(c, D3D_OK9);
+}
+static void write_bool_mask(uint32_t *mask, uint32_t start, uint32_t data, uint32_t count) {
+    if (!data || start >= 16)
+        return;
+    if (count > 16 - start)
+        count = 16 - start;
+    if (!gm_fits(data, count * 4u))
+        return;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t bit = 1u << (start + i);
+        if (rd32(data + i * 4u))
+            *mask |= bit;
+        else
+            *mask &= ~bit;
+    }
+}
+static void read_bool_mask(uint32_t mask, uint32_t start, uint32_t data, uint32_t count) {
+    if (!data || start >= 16)
+        return;
+    if (count > 16 - start)
+        count = 16 - start;
+    if (!gm_fits(data, count * 4u))
+        return;
+    for (uint32_t i = 0; i < count; ++i)
+        wr32(data + i * 4u, (mask >> (start + i)) & 1u);
+}
+void Dev_SetVertexShaderConstantB(X86 *c) {
+    ComObj *dev = this_device9(c);
+    if (dev)
+        write_bool_mask(&d9_pipeline(dev->id).vs_bool_mask, arg(c, 1), arg(c, 2), arg(c, 3));
+    com_ret(c, D3D_OK9);
+}
+void Dev_GetVertexShaderConstantB(X86 *c) {
+    ComObj *dev = this_device9(c);
+    if (dev)
+        read_bool_mask(d9_pipeline(dev->id).vs_bool_mask, arg(c, 1), arg(c, 2), arg(c, 3));
+    com_ret(c, D3D_OK9);
+}
+void Dev_SetPixelShaderConstantB(X86 *c) {
+    ComObj *dev = this_device9(c);
+    if (dev)
+        write_bool_mask(&d9_pipeline(dev->id).ps_bool_mask, arg(c, 1), arg(c, 2), arg(c, 3));
+    com_ret(c, D3D_OK9);
+}
+void Dev_GetPixelShaderConstantB(X86 *c) {
+    ComObj *dev = this_device9(c);
+    if (dev)
+        read_bool_mask(d9_pipeline(dev->id).ps_bool_mask, arg(c, 1), arg(c, 2), arg(c, 3));
+    com_ret(c, D3D_OK9);
+}
+
+// Creates a guest IDirect3DTexture9 handle whose mip data lives solely on the
+// 64-bit host / GPU backend, consuming zero guest heap memory for pixel bytes.
+extern "C" uint32_t d3d9_create_host_texture_2d(uint32_t dev_guest_ptr, uint32_t width,
+                                                uint32_t height, uint32_t levels, uint32_t d3dfmt,
+                                                const uint8_t *const *mip_bytes,
+                                                const uint32_t *mip_pitches,
+                                                const uint32_t *mip_sizes) {
+    if (!host_d9_active() || !dev_guest_ptr || !width || !height || !levels || !mip_bytes ||
+        !mip_pitches || !mip_sizes)
+        return 0;
+    imports_cs_drain();
+    ComObj *dev = com_this(dev_guest_ptr);
+    if (!dev || dev->kind != K_D3D9DEVICE)
+        return 0;
+    ComObj *tex = com_new(K_D3D9TEXTURE);
+    if (!tex)
+        return 0;
+    tex->dev_d3d = dev->id;
+    tex->d3d_version = dev->d3d_version;
+    tex->d3d_usage = 0;
+    tex->d3d_pool = 1; // D3DPOOL_MANAGED
+    tex->width = width;
+    tex->height = height;
+    tex->bpp = format_bytes(d3dfmt) * 8;
+    tex->rmask = d3dfmt;
+    tex->d9_host_owned = true;
+    uint32_t view = d9_api_view(tex, IF_D3DTEXTURE9);
+    if (!view) {
+        com_release(tex);
+        return 0;
+    }
+    HostD9TextureDesc desc{};
+    desc.id = tex->id;
+    desc.kind = HOST_D9_TEX_2D;
+    desc.width = width;
+    desc.height = height;
+    desc.levels = levels;
+    desc.format = d3dfmt;
+    desc.usage = 0;
+    desc.samples = 0;
+    host_d9_texture_define(&desc);
+    GpuMirror &m = mirror_of(tex);
+    m.defined = true;
+    m.any_dirty = false;
+    for (uint32_t l = 0; l < levels; ++l) {
+        if (mip_bytes[l] && mip_sizes[l])
+            host_d9_texture_upload_copy(tex->id, 0, l, mip_bytes[l], mip_pitches[l], mip_sizes[l]);
+    }
+    return view;
+}
+
+extern "C" void d3d9_release_host_texture(uint32_t tex_guest_ptr) {
+    if (!tex_guest_ptr)
+        return;
+    imports_cs_drain();
+    if (ComObj *tex = com_this(tex_guest_ptr))
+        com_release(tex);
 }
 
 static const ComMethod g_d3d9[] = {

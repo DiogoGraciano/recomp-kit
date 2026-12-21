@@ -270,6 +270,7 @@ struct ComObj {
     uint64_t d9_shader_key = 0;
     uint32_t d9_shader_bindings = 0;
     bool d9_shader_holds_device = false;
+    bool d9_host_owned = false; // GPU mirror populated directly by 64-bit host
     // Direct3D 9 device: its automatic depth buffer (CreateDevice/Reset with
     // EnableAutoDepthStencil), which it holds apart from the bound one.
     uint32_t d9_auto_depth = 0;

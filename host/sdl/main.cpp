@@ -29,6 +29,7 @@
 #include "../game_path.h"
 #include "../launcher/launcher_sdl.h"
 #include "../gpu/gpu_factory.h"
+#include "../../dx/host_d9.h"
 #include "../input.h"
 #include "../input_gate.h"
 #include "../input_touch.h"
@@ -44,6 +45,7 @@
 #include "platform_ui.h"
 #include "version.h"
 #include "../../dx/dx.h"
+#include "../../runtime/imports_cs.h"
 #include "../../runtime/loader.h"
 #include "../../runtime/mods_seam.h"
 #include "../../runtime/win32.h"
@@ -2106,6 +2108,10 @@ int main(int argc, char **argv) {
         _Exit(4);
     }
     host_present_stop(); // scheduler has stopped; join outside the guest baton
+    imports_cs_shutdown();
+    host_d9_shutdown();
+    D3DRenderer::setShared(nullptr);
+    delete renderer;
     host_audio_capture_end();
     boot_report_lock();
     report(stdout, false);
@@ -2114,6 +2120,8 @@ int main(int argc, char **argv) {
     apply_pointer_capture(false);
     SDL_HideWindow(g_window);
     gpu::release_window_surface(g_surface);
+    host_present_set_device(nullptr);
+    g_gpu.reset();
     SDL_DestroyWindow(g_window);
     // The audio device goes before the SDL it runs on, not in the exit
     // handlers after it: there its stream is destroyed through a freed mutex.

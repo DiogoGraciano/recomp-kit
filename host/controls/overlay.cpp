@@ -33,6 +33,7 @@ void Overlay::release() {
     layers_.clear();
     knob_ = gpu::Texture();
     knob_opacity_ = -1;
+    device_ = nullptr;
 }
 
 // Re-rasterizes and re-uploads layer `index` when its revision or the

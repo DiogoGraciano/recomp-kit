@@ -66,6 +66,7 @@ uint32_t loader_module_export_ordinal(const LoaderModule &m, uint32_t ordinal);
 // True inside the main image or any auxiliary module.
 bool loader_in_image(uint32_t addr);
 const std::string &loader_exe_path();
+extern "C" const char *recomp_game_dir(void);
 // Attach statically imported mapped DLLs before EXE TLS callbacks and entry.
 bool win32_attach_static_modules(X86 *c);
 #ifdef POPM_TESTING

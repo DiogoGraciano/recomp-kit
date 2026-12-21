@@ -60,3 +60,5 @@ bool imports_cs_defer(X86 *c, int spec, void (*fn)(X86 *), uint8_t argc);
 // Waits until the worker has run everything queued. Holding the baton; cheap when idle. True
 // when it had to wait.
 bool imports_cs_drain();
+// Drains queued calls, stops and joins the worker thread before process exit.
+void imports_cs_shutdown();

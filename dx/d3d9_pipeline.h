@@ -39,6 +39,8 @@ struct D9Pipeline {
     uint32_t vs_object = 0, ps_object = 0; // held COM objects; effects may bind bytes directly
     float vconst[256][4] = {};             // vertex shader float registers
     float pconst[32][4] = {};              // pixel shader float registers
+    uint32_t vs_bool_mask = 0;             // vertex shader boolean registers b0..b15
+    uint32_t ps_bool_mask = 0;             // pixel shader boolean registers b0..b15
     // A fresh d9_const_serial() at each write of vconst / pconst (0 after a
     // reset), so a writer can tell its own values are still in place.
     uint64_t vconst_serial = 0, pconst_serial = 0;

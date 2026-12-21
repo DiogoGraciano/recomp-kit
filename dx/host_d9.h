@@ -121,7 +121,8 @@ typedef struct HostD9Draw {
     // vconst / pconst point into, so a host may reuse its copy from an earlier draw with the
     // same value. Zero: unknown; the registers are read every time.
     uint64_t vconst_serial, pconst_serial;
-    const char *label; // what bound the shaders, for diagnostics; may be null
+    uint32_t vs_bool_mask, ps_bool_mask; // b0..b15 packed bitmasks
+    const char *label;                   // what bound the shaders, for diagnostics; may be null
 } HostD9Draw;
 
 void host_d9_draw(const HostD9Draw *draw);
@@ -156,6 +157,9 @@ void host_d9_query_drop(uint32_t id);
 // Diagnostics: log every draw of the next frame and dump its textures, with
 // `tag` in the file names.
 void host_d9_probe_next_frame(const char *tag);
+
+// Stops the D3D9 render thread and destroys its backend before the GPU device.
+void host_d9_shutdown(void);
 
 #ifdef __cplusplus
 }

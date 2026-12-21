@@ -167,6 +167,16 @@ void Vpad::set_controller_connected(bool on) {
     controller_connected_ = on;
 }
 
+float Vpad::deadzone() const {
+    std::lock_guard lock(mutex_);
+    return deadzone_;
+}
+
+void Vpad::set_deadzone(float dz) {
+    std::lock_guard lock(mutex_);
+    deadzone_ = std::clamp(dz, 0.0f, 0.5f);
+}
+
 void Vpad::reset() {
     std::lock_guard lock(mutex_);
     for (PadState &s : sources_)
@@ -179,6 +189,7 @@ void Vpad::reset() {
     rumble_low_ = rumble_high_ = 0;
     rumble_serial_ = 0;
     controller_connected_ = false;
+    deadzone_ = 0.08f;
 }
 
 Vpad &vpad() {
@@ -219,9 +230,9 @@ float unit_axis(int16_t v, float lo) {
 // A stick pair inside the radial dead zone reads as centred; outside it
 // passes through unscaled (the game applies its own curve).
 void stick_pair(int16_t x, int16_t y, float *ox, float *oy) {
-    constexpr float kDeadZone = 0.08f;
+    const float deadzone = vpad().deadzone();
     const float fx = unit_axis(x, -1.0f), fy = unit_axis(y, -1.0f);
-    if (std::hypot(fx, fy) < kDeadZone) {
+    if (std::hypot(fx, fy) < deadzone) {
         *ox = *oy = 0;
         return;
     }

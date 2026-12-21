@@ -64,6 +64,11 @@ void *host_d9_take_stage() {
 namespace {
 
 D9Backend *g_test_backend = nullptr;
+D9Backend *g_backend = nullptr;
+bool g_backend_tried = false;
+class RenderThread;
+RenderThread *g_render_thread = nullptr;
+D9Backend *g_render_thread_backend = nullptr;
 
 // The backend for the host's device: the first factory that takes it.
 D9Backend *make_backend(gpu::Device *device) {
@@ -94,22 +99,20 @@ D9Backend *backend() {
 #ifdef __EMSCRIPTEN__
     return g_web_backend.load(); // made on the main thread by host_d9_web_start
 #endif
-    static D9Backend *b = nullptr;
-    static bool tried = false;
-    if (tried)
-        return b;
+    if (g_backend_tried)
+        return g_backend;
     D3DRenderer *shared = D3DRenderer::shared();
     if (!shared)
         return nullptr; // the host has not made its device yet; ask again later
-    tried = true;
+    g_backend_tried = true;
     if (recomp_env("D3D9_CPU"))
         return nullptr;
-    b = make_backend(shared->device());
-    if (b)
-        fprintf(stderr, "d3d9: rendering on %s\n", b->name());
+    g_backend = make_backend(shared->device());
+    if (g_backend)
+        fprintf(stderr, "d3d9: rendering on %s\n", g_backend->name());
     else
         fprintf(stderr, "d3d9: no GPU renderer for this device; drawing on the CPU\n");
-    return b;
+    return g_backend;
 }
 
 enum class Op : uint8_t {
@@ -228,8 +231,32 @@ class RenderThread {
         if (threaded_ && !pumped_)
             worker_ = std::thread([this] { run(); });
     }
+    ~RenderThread() {
+        if (threaded_ && !pumped_) {
+            {
+                std::lock_guard<std::mutex> plock(producer_m_);
+                hand_over();
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                stopping_ = true;
+            }
+            work_cv_.notify_all();
+            if (worker_.joinable())
+                worker_.join();
+        } else {
+            std::lock_guard<std::mutex> plock(producer_m_);
+            if (filling_ && !filling_->commands.empty()) {
+                execute(*filling_);
+                filling_->clear();
+            }
+        }
+    }
 
     // ---- the game's side ----
+    std::unique_lock<std::mutex> lock_producer() {
+        return std::unique_lock<std::mutex>(producer_m_);
+    }
     Batch &batch() {
         return *filling_;
     }
@@ -245,6 +272,7 @@ class RenderThread {
     }
     // Everything queued has been encoded; the caller may use the backend.
     template <class F> auto sync(F &&f) -> decltype(f()) {
+        std::lock_guard<std::mutex> plock(producer_m_);
         if (!threaded_) {
             execute(*filling_);
             filling_->clear();
@@ -267,6 +295,7 @@ class RenderThread {
     // full drain) held the game for every main-thread turn. Anything that needs an answer
     // (a read, a query in step, a test's switch of device) still drains through sync().
     void present_pipelined(uint32_t backbuffer, uint32_t w, uint32_t h) {
+        std::lock_guard<std::mutex> plock(producer_m_);
         {
             std::unique_lock<std::mutex> lock(m_);
             idle_cv_.wait(lock, [this] { return presents_sent_ - presents_done_ < frames_ahead_; });
@@ -287,6 +316,7 @@ class RenderThread {
     // The game's side of a present, either way: RECOMP_D3D9_STATS reports where the game
     // thread waited for the renderer and what the constant bank saved, every 300 frames.
     void count_present(uint64_t wait_ns) {
+        std::lock_guard<std::mutex> plock(producer_m_);
         stats_.present_ns += wait_ns;
         if (++stats_.frames < 300)
             return;
@@ -441,14 +471,19 @@ class RenderThread {
         std::unique_ptr<Batch> next;
         {
             std::lock_guard<std::mutex> lock(m_);
-            queue_.push_back(std::move(filling_));
             if (!spare_.empty()) {
                 next = std::move(spare_.back());
                 spare_.pop_back();
             }
         }
+        if (!next)
+            next = std::make_unique<Batch>();
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            queue_.push_back(std::move(filling_));
+            filling_ = std::move(next);
+        }
         work_cv_.notify_one();
-        filling_ = next ? std::move(next) : std::make_unique<Batch>();
 #ifdef __EMSCRIPTEN__
         if (pumped_ && !pump_asked_.exchange(true))
             // The proxied call only asks for a timeout. The main thread runs
@@ -475,7 +510,9 @@ class RenderThread {
 #endif
         std::unique_lock<std::mutex> lock(m_);
         for (;;) {
-            work_cv_.wait(lock, [this] { return !queue_.empty(); });
+            work_cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+            if (stopping_ && queue_.empty())
+                break;
             std::unique_ptr<Batch> b = std::move(queue_.front());
             queue_.pop_front();
             busy_ = true;
@@ -608,6 +645,7 @@ class RenderThread {
         }
         // Not ready: make sure the END is on its way rather than waiting for
         // the game's next draws to fill a batch.
+        std::lock_guard<std::mutex> plock(producer_m_);
         if (threaded_) {
             if (filling_->commands.empty())
                 filling_->commands.push_back(Command{Op::Publish});
@@ -656,12 +694,14 @@ class RenderThread {
     int main_depth_ = 0;                  // main thread only
     bool pump_missed_ = false;            // main thread only
     std::thread worker_;
+    std::mutex producer_m_; // guards filling_, stats_, hand_over(); ordered before m_
     std::mutex m_;
     std::condition_variable work_cv_, idle_cv_;
     std::deque<std::unique_ptr<Batch>> queue_;
     std::vector<std::unique_ptr<Batch>> spare_;
     std::unique_ptr<Batch> filling_ = std::make_unique<Batch>();
     bool busy_ = false;
+    bool stopping_ = false;
     uint64_t presents_sent_ = 0, presents_done_ = 0; // pipelined presents, under m_
     uint32_t frames_ahead_ = 2;
     // The game's side (count_present): waits for the renderer and constant copies.
@@ -673,17 +713,15 @@ class RenderThread {
 };
 
 RenderThread *render_thread() {
-    static RenderThread *t = nullptr;
-    static D9Backend *for_backend = nullptr;
     D9Backend *r = backend();
     if (!r)
         return nullptr;
-    if (r != for_backend) {
+    if (r != g_render_thread_backend) {
         // A test swapped the backend: the old thread (if any) is idle; leave it.
-        for_backend = r;
-        t = new RenderThread(r);
+        g_render_thread_backend = r;
+        g_render_thread = new RenderThread(r);
     }
-    return t;
+    return g_render_thread;
 }
 
 // The d9 caches decode a program once for everyone; decoding it here means the
@@ -702,6 +740,7 @@ void push(Op op, uint32_t a) {
     if (RenderThread *t = render_thread()) {
         Command c{op};
         c.a = a;
+        auto plock = t->lock_producer();
         t->batch().commands.push_back(c);
         t->submitted();
     }
@@ -740,6 +779,7 @@ void host_d9_shader_created(const uint8_t *bytes, uint32_t size, uint64_t key, i
     Command c{Op::ShaderCreated};
     c.shader_key = key;
     c.program = &program;
+    auto plock = t->lock_producer();
     t->batch().commands.push_back(c);
     t->submitted();
 }
@@ -749,6 +789,7 @@ void host_d9_texture_define(const HostD9TextureDesc *desc) {
         return;
     Command c{Op::Define};
     c.desc = *desc;
+    auto plock = t->lock_producer();
     t->batch().commands.push_back(c);
     t->submitted();
 }
@@ -766,6 +807,7 @@ void host_d9_texture_upload_copy(uint32_t id, uint32_t face, uint32_t level, con
     RenderThread *t = render_thread();
     if (!t || !bytes)
         return;
+    auto plock = t->lock_producer();
     Batch &b = t->batch();
     Command c{Op::TextureUpload};
     c.a = id;
@@ -786,6 +828,7 @@ void host_d9_buffer_upload(uint32_t id, uint32_t total, uint32_t offset, const u
     RenderThread *t = render_thread();
     if (!t || !bytes)
         return;
+    auto plock = t->lock_producer();
     Batch &b = t->batch();
     Command c{Op::BufferUpload};
     c.a = id;
@@ -803,6 +846,7 @@ void host_d9_draw(const HostD9Draw *draw) {
     RenderThread *t = render_thread();
     if (!t || !draw)
         return;
+    auto plock = t->lock_producer();
     Batch &b = t->batch();
     Command &c = b.commands.emplace_back();
     c.op = Op::Draw;
@@ -850,6 +894,7 @@ void host_d9_clear(const HostD9Target *target, const int32_t viewport[4], uint32
     RenderThread *t = render_thread();
     if (!t || !target)
         return;
+    auto plock = t->lock_producer();
     Batch &b = t->batch();
     Command c{Op::Clear};
     c.target = *target;
@@ -877,6 +922,7 @@ void host_d9_stretch(HostD9Surface src, const int32_t src_rect[4], HostD9Surface
     if (dst_rect)
         memcpy(c.r1, dst_rect, sizeof c.r1);
     c.a = filter;
+    auto plock = t->lock_producer();
     t->batch().commands.push_back(c);
     t->submitted();
 }
@@ -908,6 +954,7 @@ void host_d9_query_end(uint32_t id) {
         Command c{Op::QueryEnd};
         c.a = id;
         c.b = t->query_issued(id);
+        auto plock = t->lock_producer();
         t->batch().commands.push_back(c);
         t->submitted();
     }
@@ -948,6 +995,7 @@ void host_d9_probe_next_frame(const char *tag) {
     RenderThread *t = render_thread();
     if (!t)
         return;
+    auto plock = t->lock_producer();
     Batch &b = t->batch();
     Command c{Op::Probe};
     if (tag) {
@@ -957,6 +1005,17 @@ void host_d9_probe_next_frame(const char *tag) {
     }
     b.commands.push_back(c);
     t->submitted();
+}
+
+void host_d9_shutdown(void) {
+    RenderThread *t = g_render_thread;
+    D9Backend *b = g_backend;
+    g_render_thread = nullptr;
+    g_render_thread_backend = nullptr;
+    g_backend = nullptr;
+    g_backend_tried = false;
+    delete t;
+    delete b;
 }
 
 #ifdef __EMSCRIPTEN__

@@ -407,6 +407,107 @@ class VkRenderer final : public D9Backend {
             fprintf(stderr, "d3d9 vulkan: the renderer could not start\n");
     }
 
+    ~VkRenderer() override {
+        if (!vk_)
+            return;
+        end_pass();
+        flush();
+        wait_all();
+        vkDeviceWaitIdle(vk_);
+        for (auto &kv : textures_)
+            retire_tex(kv.second);
+        textures_.clear();
+        tex_index_.clear();
+        for (auto &g : graves_)
+            if (g.free)
+                g.free();
+        graves_.clear();
+        for (auto &kv : buffers_) {
+            free_host_buffer(kv.second.buf);
+            for (SpareBuf &s : kv.second.spares)
+                free_host_buffer(s.buf);
+        }
+        buffers_.clear();
+        for (auto &kv : fitted_depth_) {
+            if (kv.second.view)
+                vkDestroyImageView(vk_, kv.second.view, nullptr);
+            if (kv.second.image)
+                vkDestroyImage(vk_, kv.second.image, nullptr);
+            if (kv.second.memory)
+                vkFreeMemory(vk_, kv.second.memory, nullptr);
+        }
+        fitted_depth_.clear();
+        auto destroy_ph = [&](Placeholder &p) {
+            if (p.view)
+                vkDestroyImageView(vk_, p.view, nullptr);
+            if (p.image)
+                vkDestroyImage(vk_, p.image, nullptr);
+            if (p.memory)
+                vkFreeMemory(vk_, p.memory, nullptr);
+            p = Placeholder{};
+        };
+        destroy_ph(black_);
+        destroy_ph(black_cube_);
+        destroy_ph(far_depth_);
+        destroy_ph(kept_);
+        queries_.clear();
+        for (auto &kv : modules_)
+            if (kv.second)
+                vkDestroyShaderModule(vk_, kv.second, nullptr);
+        modules_.clear();
+        for (auto &kv : pipelines_)
+            if (kv.second)
+                vkDestroyPipeline(vk_, kv.second, nullptr);
+        pipelines_.clear();
+        for (auto &kv : samplers_)
+            if (kv.second)
+                vkDestroySampler(vk_, kv.second, nullptr);
+        samplers_.clear();
+        if (shadow_sampler_) {
+            vkDestroySampler(vk_, shadow_sampler_, nullptr);
+            shadow_sampler_ = VK_NULL_HANDLE;
+        }
+        for (auto &f : all_frames_) {
+            for (VkDescriptorPool p : f->pools)
+                if (p)
+                    vkDestroyDescriptorPool(vk_, p, nullptr);
+            if (f->queries)
+                vkDestroyQueryPool(vk_, f->queries, nullptr);
+            for (HostBuffer &hb : f->ring.chunks)
+                free_host_buffer(hb);
+            if (f->fence)
+                vkDestroyFence(vk_, f->fence, nullptr);
+            if (f->pool)
+                vkDestroyCommandPool(vk_, f->pool, nullptr);
+        }
+        all_frames_.clear();
+        free_frames_.clear();
+        in_flight_.clear();
+        cur_ = nullptr;
+        free_host_buffer(zero_);
+        free_host_buffer(readback_);
+        if (oneshot_fence_) {
+            vkDestroyFence(vk_, oneshot_fence_, nullptr);
+            oneshot_fence_ = VK_NULL_HANDLE;
+        }
+        if (oneshot_pool_) {
+            vkDestroyCommandPool(vk_, oneshot_pool_, nullptr);
+            oneshot_pool_ = VK_NULL_HANDLE;
+        }
+        if (cache_) {
+            vkDestroyPipelineCache(vk_, cache_, nullptr);
+            cache_ = VK_NULL_HANDLE;
+        }
+        if (layout_) {
+            vkDestroyPipelineLayout(vk_, layout_, nullptr);
+            layout_ = VK_NULL_HANDLE;
+        }
+        if (set_layout_) {
+            vkDestroyDescriptorSetLayout(vk_, set_layout_, nullptr);
+            set_layout_ = VK_NULL_HANDLE;
+        }
+    }
+
     bool ok() const {
         return ok_;
     }
@@ -835,9 +936,11 @@ class VkRenderer final : public D9Backend {
         vparams.halfpix[1] = d.viewport[3] ? -(63.0f / 64.0f) / d.viewport[3] : 0.0f;
         memcpy(vparams.ascale, layout.ascale, sizeof layout.ascale);
         vparams.bgra[0] = (int32_t)layout.bgra;
+        vparams.bgra[1] = (int32_t)d.vs_bool_mask;
         D9PSParams pparams{};
         pparams.alpha_func = rs[RS_ALPHATESTENABLE] ? (int32_t)rs[RS_ALPHAFUNC] : 8;
         pparams.alpha_ref = (rs[RS_ALPHAREF] & 0xff) / 255.0f;
+        pparams.pad0 = (int32_t)d.ps_bool_mask;
         if (rs[RS_FOGENABLE]) {
             uint32_t table = rs[RS_FOGTABLEMODE];
             pparams.fog_mode = table == 3 ? 2 : table == 1 ? 3 : table == 2 ? 4 : 1;
