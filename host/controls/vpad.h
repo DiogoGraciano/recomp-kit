@@ -104,6 +104,9 @@ class Vpad {
     float deadzone() const;
     void set_deadzone(float dz);
 
+    bool rumble_enabled() const;
+    void set_rumble_enabled(bool on);
+
     // Back to the constructed state: no sources, no edges, no rumble. This
     // also resets the edge sequence counter to 0, so any reader tracking an
     // `after_sequence` must reset its own tracking too, or it will treat
@@ -125,6 +128,7 @@ class Vpad {
     uint16_t rumble_low_ = 0, rumble_high_ = 0;
     uint64_t rumble_serial_ = 0;
     bool controller_connected_ = false;
+    bool rumble_enabled_ = true;
     float deadzone_ = 0.08f;
 };
 

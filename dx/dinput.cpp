@@ -60,6 +60,225 @@ const uint32_t DIPROP_BUFFERSIZE = 1;
 const uint32_t DIPROP_AXISMODE = 2;
 const uint32_t DIPROP_GRANULARITY = 3;
 const uint32_t DIPROP_RANGE = 4;
+const uint32_t DIPROP_FFGAIN = 7;
+const uint32_t DIPROP_AUTOCENTER = 9;
+
+// ---------------------------------------------------------------------------
+// DirectInput Force Feedback (IDirectInputEffect) routed to host_pad_rumble()
+// ---------------------------------------------------------------------------
+struct DiEffectType {
+    uint8_t guid[16];
+    uint32_t eff_type; // DIEFT_*
+    uint32_t kind;     // 0=constant, 1=periodic, 2=ramp, 3=condition
+    const char *name;
+};
+
+const DiEffectType kDiEffects[] = {
+    {IID_BYTES(0x13541C20, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x01u,
+     0u, "Constant Force"},
+    {IID_BYTES(0x13541C21, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x02u,
+     2u, "Ramp Force"},
+    {IID_BYTES(0x13541C22, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x03u,
+     1u, "Square"},
+    {IID_BYTES(0x13541C23, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x03u,
+     1u, "Sine"},
+    {IID_BYTES(0x13541C24, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x03u,
+     1u, "Triangle"},
+    {IID_BYTES(0x13541C25, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x03u,
+     1u, "Sawtooth Up"},
+    {IID_BYTES(0x13541C26, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x03u,
+     1u, "Sawtooth Down"},
+    {IID_BYTES(0x13541C27, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x04u,
+     3u, "Spring"},
+    {IID_BYTES(0x13541C28, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x04u,
+     3u, "Damper"},
+    {IID_BYTES(0x13541C29, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x04u,
+     3u, "Inertia"},
+    {IID_BYTES(0x13541C2A, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x04u,
+     3u, "Friction"},
+    {IID_BYTES(0x13541C2B, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35), 0x05u,
+     0u, "Custom Force"},
+};
+
+const uint32_t DIEFFECT_SIZE_DX5 = 0x34u;
+const uint32_t DIEFFECT_SIZE_DX6 = 0x38u;
+const uint32_t DIEFFINFOA_SIZE = 280u;
+const uint32_t DIEFFINFOW_SIZE = 540u;
+
+const uint32_t DIEP_DURATION = 0x00000001u;
+const uint32_t DIEP_GAIN = 0x00000004u;
+const uint32_t DIEP_TYPESPECIFICPARAMS = 0x00000100u;
+const uint32_t DIEP_START = 0x20000000u;
+const uint32_t DIEP_ALLPARAMS_MASK = 0x000001FFu;
+const uint32_t DIEGES_PLAYING = 0x00000001u;
+
+const uint32_t DIGFFS_EMPTY = 0x00000001u;
+const uint32_t DIGFFS_STOPPED = 0x00000002u;
+const uint32_t DIGFFS_PAUSED = 0x00000004u;
+const uint32_t DIGFFS_ACTUATORSON = 0x00000010u;
+const uint32_t DIGFFS_POWERON = 0x00000040u;
+
+const uint32_t DISFFC_RESET = 0x00000001u;
+const uint32_t DISFFC_STOPALL = 0x00000002u;
+const uint32_t DISFFC_PAUSE = 0x00000004u;
+const uint32_t DISFFC_CONTINUE = 0x00000008u;
+
+std::vector<uint32_t> g_di_effects;
+uint16_t g_last_rumble_low = 0, g_last_rumble_high = 0;
+
+int find_effect_type(uint32_t guid_addr) {
+    if (!guid_addr || !gm_valid(guid_addr, 16))
+        return -1;
+    const uint8_t *g = gm_ptr(guid_addr);
+    for (size_t i = 0; i < std::size(kDiEffects); ++i) {
+        if (memcmp(g, kDiEffects[i].guid, 16) == 0)
+            return (int)i;
+    }
+    return -1;
+}
+
+uint32_t abs_clamped_10000(int32_t v) {
+    int64_t a = v < 0 ? -(int64_t)v : (int64_t)v;
+    return a > 10000 ? 10000u : (uint32_t)a;
+}
+
+void write_effect_info(uint32_t at, uint32_t size, bool wide, const DiEffectType &e) {
+    gm_zero(at, size);
+    wr32(at, size);
+    memcpy(gm_ptr(at + 4), e.guid, 16);
+    wr32(at + 20, e.eff_type);
+    wr32(at + 24, DIEP_ALLPARAMS_MASK);
+    wr32(at + 28, DIEP_ALLPARAMS_MASK);
+    if (wide)
+        di_put_wide(at + 32, e.name, 260);
+    else
+        gm_put_str(at + 32, e.name, 260);
+}
+
+void recompute_di_rumble() {
+    uint64_t now = host_millis();
+    uint32_t max_low = 0, max_high = 0;
+    for (uint32_t id : g_di_effects) {
+        ComObj *eff = com_get(id);
+        if (!eff || eff->kind != K_DIEFFECT || !eff->di_eff_playing)
+            continue;
+        if (eff->di_eff_duration != 0xFFFFFFFFu && eff->di_eff_duration > 0) {
+            uint64_t dur_ms = ((uint64_t)eff->di_eff_duration + 999u) / 1000u;
+            if (now >= eff->di_eff_start_ms + dur_ms) {
+                eff->di_eff_playing = false;
+                continue;
+            }
+        }
+        ComObj *dev = com_get(eff->di_eff_device);
+        if (!dev || dev->kind != K_DIDEVICE || dev->di_ff_paused)
+            continue;
+        uint64_t scaled = (uint64_t)eff->di_eff_mag * eff->di_eff_gain / 10000u;
+        scaled = scaled * dev->di_ff_gain / 10000u;
+        uint32_t motor = (uint32_t)((scaled * 65535u) / 10000u);
+        if (motor > 65535u)
+            motor = 65535u;
+        uint32_t low = 0, high = 0;
+        switch (eff->di_eff_kind) {
+        case 0: // constant
+            low = motor;
+            high = motor / 2u;
+            break;
+        case 1: // periodic
+            low = motor / 2u;
+            high = motor;
+            break;
+        case 2: // ramp
+            low = motor;
+            high = motor;
+            break;
+        default: // condition
+            low = motor / 2u;
+            high = motor / 2u;
+            break;
+        }
+        if (low > max_low)
+            max_low = low;
+        if (high > max_high)
+            max_high = high;
+    }
+    uint16_t lo = (uint16_t)max_low, hi = (uint16_t)max_high;
+    if (lo != g_last_rumble_low || hi != g_last_rumble_high) {
+        g_last_rumble_low = lo;
+        g_last_rumble_high = hi;
+        host_pad_rumble(lo, hi);
+    }
+}
+
+uint32_t parse_effect_params(ComObj *eff, uint32_t peff, uint32_t flags) {
+    if (!peff || !gm_valid(peff, 4))
+        return DIERR_INVALIDPARAM;
+    uint32_t size = rd32(peff);
+    if ((size != DIEFFECT_SIZE_DX5 && size != DIEFFECT_SIZE_DX6) || !gm_valid(peff, size))
+        return DIERR_INVALIDPARAM;
+    eff->di_eff_flags = rd32(peff + 0x04);
+    if (flags & DIEP_DURATION)
+        eff->di_eff_duration = rd32(peff + 0x08);
+    if (flags & DIEP_GAIN) {
+        uint32_t g = rd32(peff + 0x10);
+        eff->di_eff_gain = g > 10000u ? 10000u : g;
+    }
+    if (flags & DIEP_TYPESPECIFICPARAMS) {
+        uint32_t cb = rd32(peff + 0x2c);
+        uint32_t lpv = rd32(peff + 0x30);
+        if (cb && (!lpv || !gm_valid(lpv, cb)))
+            return DIERR_INVALIDPARAM;
+        if (cb && lpv) {
+            if (eff->di_eff_kind == 0 && cb >= 4) {
+                eff->di_eff_mag = abs_clamped_10000((int32_t)rd32(lpv));
+            } else if (eff->di_eff_kind == 1 && cb >= 4) {
+                uint32_t m = rd32(lpv);
+                eff->di_eff_mag = m > 10000u ? 10000u : m;
+            } else if (eff->di_eff_kind == 2 && cb >= 8) {
+                uint32_t a = abs_clamped_10000((int32_t)rd32(lpv));
+                uint32_t b = abs_clamped_10000((int32_t)rd32(lpv + 4));
+                eff->di_eff_mag = a > b ? a : b;
+            } else if (eff->di_eff_kind == 3 && cb >= 12) {
+                uint32_t p = abs_clamped_10000((int32_t)rd32(lpv + 4));
+                uint32_t n = abs_clamped_10000((int32_t)rd32(lpv + 8));
+                eff->di_eff_mag = p > n ? p : n;
+            }
+        }
+    }
+    if (flags & DIEP_START) {
+        eff->di_eff_playing = true;
+        eff->di_eff_start_ms = host_millis();
+    }
+    return DI_OK;
+}
+
+void effect_destroy(ComObj *eff) {
+    eff->di_eff_playing = false;
+    g_di_effects.erase(std::remove(g_di_effects.begin(), g_di_effects.end(), eff->id),
+                       g_di_effects.end());
+    recompute_di_rumble();
+}
+
+void dinput_set_notify(uint32_t obj_id, uint32_t event);
+
+void device_destroy(ComObj *dev) {
+    bool changed = false;
+    for (uint32_t id : g_di_effects) {
+        ComObj *eff = com_get(id);
+        if (eff && eff->di_eff_device == dev->id) {
+            eff->di_eff_playing = false;
+            eff->di_eff_device = 0;
+            changed = true;
+        }
+    }
+    if (changed)
+        recompute_di_rumble();
+    dinput_set_notify(dev->id, 0);
+}
+
+ComObj *this_effect(X86 *c) {
+    ComObj *o = com_this_arg(c, IF_DINPUTEFFECT);
+    return (o && o->kind == K_DIEFFECT) ? o : nullptr;
+}
 
 // The byte offsets a mouse event reports in dwOfs, matching DIMOUSESTATE.
 const uint32_t DIMOFS_X = 0;
@@ -499,6 +718,16 @@ void Device_GetProperty(X86 *c) {
         com_ret(c, DI_OK);
         return;
     }
+    if (is_joystick(d) && prop == DIPROP_FFGAIN) {
+        wr32(ph + DIPROPDWORD_OFF_dwData, d->di_ff_gain);
+        com_ret(c, DI_OK);
+        return;
+    }
+    if (is_joystick(d) && prop == DIPROP_AUTOCENTER) {
+        wr32(ph + DIPROPDWORD_OFF_dwData, d->di_ff_autocenter ? 1u : 0u);
+        com_ret(c, DI_OK);
+        return;
+    }
     log_once("dinput.getprop", "dinput: GetProperty %u is not supported", prop);
     com_ret(c, DIERR_UNSUPPORTED);
 }
@@ -527,6 +756,18 @@ void Device_SetProperty(X86 *c) {
     }
     if (prop == DIPROP_AXISMODE) {
         d->axis_mode_absolute = rd32(ph + DIPROPDWORD_OFF_dwData);
+        com_ret(c, DI_OK);
+        return;
+    }
+    if (is_joystick(d) && prop == DIPROP_FFGAIN) {
+        uint32_t g = rd32(ph + DIPROPDWORD_OFF_dwData);
+        d->di_ff_gain = g > 10000u ? 10000u : g;
+        recompute_di_rumble();
+        com_ret(c, DI_OK);
+        return;
+    }
+    if (is_joystick(d) && prop == DIPROP_AUTOCENTER) {
+        d->di_ff_autocenter = rd32(ph + DIPROPDWORD_OFF_dwData) != 0;
         com_ret(c, DI_OK);
         return;
     }
@@ -840,13 +1081,299 @@ void Device_GetDeviceInfo(X86 *c) {
 DX_STUB(Device_RunControlPanel, DIERR_UNSUPPORTED)
 DX_STUB(Device_Initialize, DI_OK)
 
+// --- IDirectInputEffect
+void Effect_Initialize(X86 *c) {
+    ComObj *eff = this_effect(c);
+    com_ret(c, eff ? DI_OK : DIERR_INVALIDPARAM);
+}
+void Effect_GetEffectGuid(X86 *c) {
+    ComObj *eff = this_effect(c);
+    uint32_t out = arg(c, 1);
+    if (!eff || !out || !gm_valid(out, 16) || eff->di_eff_guid_idx >= std::size(kDiEffects)) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    memcpy(gm_ptr(out), kDiEffects[eff->di_eff_guid_idx].guid, 16);
+    com_ret(c, DI_OK);
+}
+void Effect_GetParameters(X86 *c) {
+    ComObj *eff = this_effect(c);
+    uint32_t peff = arg(c, 1);
+    uint32_t flags = arg(c, 2);
+    if (!eff || !peff || !gm_valid(peff, 4)) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    uint32_t size = rd32(peff);
+    if ((size != DIEFFECT_SIZE_DX5 && size != DIEFFECT_SIZE_DX6) || !gm_valid(peff, size)) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    wr32(peff + 0x04, eff->di_eff_flags);
+    if (flags & DIEP_DURATION)
+        wr32(peff + 0x08, eff->di_eff_duration);
+    if (flags & DIEP_GAIN)
+        wr32(peff + 0x10, eff->di_eff_gain);
+    com_ret(c, DI_OK);
+}
+void Effect_SetParameters(X86 *c) {
+    ComObj *eff = this_effect(c);
+    uint32_t peff = arg(c, 1);
+    uint32_t flags = arg(c, 2);
+    if (!eff) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    uint32_t hr = parse_effect_params(eff, peff, flags);
+    if (hr == DI_OK)
+        recompute_di_rumble();
+    com_ret(c, hr);
+}
+void Effect_Start(X86 *c) {
+    ComObj *eff = this_effect(c);
+    if (!eff) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    eff->di_eff_downloaded = true;
+    eff->di_eff_playing = true;
+    eff->di_eff_start_ms = host_millis();
+    recompute_di_rumble();
+    com_ret(c, DI_OK);
+}
+void Effect_Stop(X86 *c) {
+    ComObj *eff = this_effect(c);
+    if (!eff) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    eff->di_eff_playing = false;
+    recompute_di_rumble();
+    com_ret(c, DI_OK);
+}
+void Effect_GetEffectStatus(X86 *c) {
+    ComObj *eff = this_effect(c);
+    uint32_t out = arg(c, 1);
+    if (!eff || !out || !gm_valid(out, 4)) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    recompute_di_rumble();
+    wr32(out, eff->di_eff_playing ? DIEGES_PLAYING : 0u);
+    com_ret(c, DI_OK);
+}
+void Effect_Download(X86 *c) {
+    ComObj *eff = this_effect(c);
+    if (!eff) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    eff->di_eff_downloaded = true;
+    com_ret(c, DI_OK);
+}
+void Effect_Unload(X86 *c) {
+    ComObj *eff = this_effect(c);
+    if (!eff) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    eff->di_eff_playing = false;
+    eff->di_eff_downloaded = false;
+    recompute_di_rumble();
+    com_ret(c, DI_OK);
+}
+DX_STUB(Effect_Escape, DIERR_UNSUPPORTED)
+
+const ComMethod g_dieffect[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"Initialize", 4, Effect_Initialize},
+    {"GetEffectGuid", 2, Effect_GetEffectGuid},
+    {"GetParameters", 3, Effect_GetParameters},
+    {"SetParameters", 3, Effect_SetParameters},
+    {"Start", 3, Effect_Start},
+    {"Stop", 1, Effect_Stop},
+    {"GetEffectStatus", 2, Effect_GetEffectStatus},
+    {"Download", 1, Effect_Download},
+    {"Unload", 1, Effect_Unload},
+    {"Escape", 2, Effect_Escape},
+};
+
 // --- IDirectInputDevice2A additions (force feedback and polling)
-DX_STUB(Device_CreateEffect, DIERR_UNSUPPORTED)
-DX_STUB(Device_EnumEffects, DI_OK)
-DX_STUB(Device_GetEffectInfo, DIERR_UNSUPPORTED)
-DX_STUB(Device_GetForceFeedbackState, DIERR_UNSUPPORTED)
-DX_STUB(Device_SendForceFeedbackCommand, DIERR_UNSUPPORTED)
-DX_STUB(Device_EnumCreatedEffectObjects, DI_OK)
+void Device_CreateEffect(X86 *c) {
+    ComObj *d = this_device(c);
+    uint32_t rguid = arg(c, 1), peff = arg(c, 2), out = arg(c, 3), outer = arg(c, 4);
+    if (!d || !out || !gm_valid(out, 4)) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    com_out_ptr(out, 0);
+    if (outer) {
+        com_ret(c, CLASS_E_NOAGGREGATION);
+        return;
+    }
+    if (!is_joystick(d)) {
+        com_ret(c, DIERR_UNSUPPORTED);
+        return;
+    }
+    int idx = find_effect_type(rguid);
+    if (idx < 0) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    ComObj *eff = com_new(K_DIEFFECT);
+    if (!eff) {
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    eff->di_eff_device = d->id;
+    eff->di_eff_guid_idx = (uint32_t)idx;
+    eff->di_eff_kind = kDiEffects[idx].kind;
+    if (peff) {
+        uint32_t hr = parse_effect_params(eff, peff, DIEP_ALLPARAMS_MASK);
+        if (hr != DI_OK) {
+            com_release(eff);
+            com_ret(c, hr);
+            return;
+        }
+        eff->di_eff_downloaded = d->acquired;
+    }
+    uint32_t view = com_view(eff, IF_DINPUTEFFECT);
+    if (!view) {
+        com_release(eff);
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    g_di_effects.push_back(eff->id);
+    com_out_ptr(out, view);
+    com_ret(c, DI_OK);
+}
+void Device_EnumEffects(X86 *c) {
+    ComObj *d = this_device(c);
+    uint32_t cb = arg(c, 1), ref = arg(c, 2), filter = arg(c, 3) & 0xFFu;
+    if (!d || !cb) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    if (!is_joystick(d)) {
+        com_ret(c, DI_OK);
+        return;
+    }
+    uint32_t size = d->di_wide ? DIEFFINFOW_SIZE : DIEFFINFOA_SIZE;
+    for (const DiEffectType &e : kDiEffects) {
+        if (filter && e.eff_type != filter)
+            continue;
+        uint32_t a = di_scratch(size);
+        if (!a)
+            return com_ret(c, E_OUTOFMEMORY);
+        write_effect_info(a, size, d->di_wide, e);
+        if (guest_call(c, cb, a, ref) != 1)
+            break;
+    }
+    com_ret(c, DI_OK);
+}
+void Device_GetEffectInfo(X86 *c) {
+    ComObj *d = this_device(c);
+    uint32_t out = arg(c, 1), rguid = arg(c, 2);
+    if (!d || !out || !gm_valid(out, 4)) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    if (!is_joystick(d)) {
+        com_ret(c, DIERR_UNSUPPORTED);
+        return;
+    }
+    uint32_t size = rd32(out);
+    uint32_t expect = d->di_wide ? DIEFFINFOW_SIZE : DIEFFINFOA_SIZE;
+    if (size != expect || !gm_valid(out, size)) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    int idx = find_effect_type(rguid);
+    if (idx < 0) {
+        com_ret(c, DIERR_OBJECTNOTFOUND);
+        return;
+    }
+    write_effect_info(out, size, d->di_wide, kDiEffects[idx]);
+    com_ret(c, DI_OK);
+}
+void Device_GetForceFeedbackState(X86 *c) {
+    ComObj *d = this_device(c);
+    uint32_t out = arg(c, 1);
+    if (!d || !out || !gm_valid(out, 4)) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    if (!is_joystick(d)) {
+        com_ret(c, DIERR_UNSUPPORTED);
+        return;
+    }
+    recompute_di_rumble();
+    bool any = false, playing = false;
+    for (uint32_t id : g_di_effects) {
+        ComObj *eff = com_get(id);
+        if (!eff || eff->di_eff_device != d->id)
+            continue;
+        any = true;
+        if (eff->di_eff_playing)
+            playing = true;
+    }
+    uint32_t state = DIGFFS_POWERON | DIGFFS_ACTUATORSON;
+    if (!any)
+        state |= DIGFFS_EMPTY;
+    if (!playing)
+        state |= DIGFFS_STOPPED;
+    if (d->di_ff_paused)
+        state |= DIGFFS_PAUSED;
+    wr32(out, state);
+    com_ret(c, DI_OK);
+}
+void Device_SendForceFeedbackCommand(X86 *c) {
+    ComObj *d = this_device(c);
+    uint32_t cmd = arg(c, 1);
+    if (!d) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    if (!is_joystick(d)) {
+        com_ret(c, DIERR_UNSUPPORTED);
+        return;
+    }
+    if (cmd == DISFFC_RESET || cmd == DISFFC_STOPALL) {
+        for (uint32_t id : g_di_effects) {
+            ComObj *eff = com_get(id);
+            if (eff && eff->di_eff_device == d->id)
+                eff->di_eff_playing = false;
+        }
+        if (cmd == DISFFC_RESET)
+            d->di_ff_paused = false;
+    } else if (cmd == DISFFC_PAUSE) {
+        d->di_ff_paused = true;
+    } else if (cmd == DISFFC_CONTINUE) {
+        d->di_ff_paused = false;
+    }
+    recompute_di_rumble();
+    com_ret(c, DI_OK);
+}
+void Device_EnumCreatedEffectObjects(X86 *c) {
+    ComObj *d = this_device(c);
+    uint32_t cb = arg(c, 1), ref = arg(c, 2);
+    if (!d || !cb) {
+        com_ret(c, DIERR_INVALIDPARAM);
+        return;
+    }
+    std::vector<uint32_t> snapshot = g_di_effects;
+    for (uint32_t id : snapshot) {
+        ComObj *eff = com_get(id);
+        if (!eff || eff->di_eff_device != d->id)
+            continue;
+        uint32_t view = com_view(eff, IF_DINPUTEFFECT);
+        if (view && guest_call(c, cb, view, ref) != 1)
+            break;
+    }
+    com_ret(c, DI_OK);
+}
 DX_STUB(Device_Escape, DIERR_UNSUPPORTED)
 
 void Device_Poll(X86 *c) {
@@ -1021,8 +1548,7 @@ static void enum_devices(X86 *c, bool v8) {
     uint32_t version = di_ ? di_->di_version : 0;
     if (v8 && version < DIRECTINPUT_VERSION_8)
         version = DIRECTINPUT_VERSION_8;
-    if (!stopped && joy_served() && joy_enum_matches(devtype, version) &&
-        !(flags & DIEDFL_FORCEFEEDBACK)) {
+    if (!stopped && joy_served() && joy_enum_matches(devtype, version)) {
         uint32_t a = scratch(INST_SIZE);
         if (a) {
             wr32(a, INST_SIZE);
@@ -1283,6 +1809,8 @@ uint32_t di_scratch(uint32_t n) {
 }
 
 void dinput_reset() {
+    g_di_effects.clear();
+    g_last_rumble_low = g_last_rumble_high = 0;
     g_scratch = 0;
     g_scratch_size = 0;
     // The devices these handles belonged to are gone with the arena, and the
@@ -1310,6 +1838,11 @@ void dinput_register() {
                std::size(g_didevice8));
     com_bind(IF_DINPUT8, K_DINPUT);
     com_bind(IF_DINPUTDEVICE8, K_DIDEVICE);
+    com_define(IF_DINPUTEFFECT, "DINPUT8.dll", "IDirectInputEffect", g_dieffect,
+               std::size(g_dieffect));
+    com_bind(IF_DINPUTEFFECT, K_DIEFFECT);
+    com_set_destructor(K_DIEFFECT, effect_destroy);
+    com_set_destructor(K_DIDEVICE, device_destroy);
     // {BF798030-483A-4DA2-AA99-5D64ED369700}, {54D41080-DC15-4833-A41B-748F73A38179}
     static const uint8_t iid8[16] =
         IID_BYTES(0xBF798030, 0x483A, 0x4DA2, 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00);

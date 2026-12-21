@@ -114,6 +114,16 @@ static const uint32_t DIPH_DEVICE = 0;
 static const uint32_t DIPH_BYOFFSET = 1;
 static const uint32_t DIPH_BYID = 2;
 
+// Force-feedback capability flag and DirectX 5 DIDEVCAPS tail offsets.
+static const uint32_t DIDC_FORCEFEEDBACK = 0x00000100u;
+enum {
+    DIDC_OFF_dwFFSamplePeriod = 0x18,
+    DIDC_OFF_dwFFMinTimeResolution = 0x1c,
+    DIDC_OFF_dwFirmwareRevision = 0x20,
+    DIDC_OFF_dwHardwareRevision = 0x24,
+    DIDC_OFF_dwFFDriverVersion = 0x28,
+};
+
 // JOY_AXES axes in DIJOYSTATE order (lX lY lZ lRx lRy lRz), JOY_BUTTONS
 // buttons and one POV.
 enum { JOY_AXES = 6, JOY_BUTTONS = 13, JOY_POVS = 1 };

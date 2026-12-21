@@ -139,6 +139,10 @@ bool Vpad::next_edge(uint32_t after_sequence, PadEdge *out) const {
 
 void Vpad::request_rumble(uint16_t low, uint16_t high) {
     std::lock_guard lock(mutex_);
+    if (!rumble_enabled_) {
+        low = 0;
+        high = 0;
+    }
     rumble_low_ = low;
     rumble_high_ = high;
     ++rumble_serial_;
@@ -177,6 +181,21 @@ void Vpad::set_deadzone(float dz) {
     deadzone_ = std::clamp(dz, 0.0f, 0.5f);
 }
 
+bool Vpad::rumble_enabled() const {
+    std::lock_guard lock(mutex_);
+    return rumble_enabled_;
+}
+
+void Vpad::set_rumble_enabled(bool on) {
+    std::lock_guard lock(mutex_);
+    rumble_enabled_ = on;
+    if (!on && (rumble_low_ || rumble_high_)) {
+        rumble_low_ = 0;
+        rumble_high_ = 0;
+        ++rumble_serial_;
+    }
+}
+
 void Vpad::reset() {
     std::lock_guard lock(mutex_);
     for (PadState &s : sources_)
@@ -189,6 +208,7 @@ void Vpad::reset() {
     rumble_low_ = rumble_high_ = 0;
     rumble_serial_ = 0;
     controller_connected_ = false;
+    rumble_enabled_ = true;
     deadzone_ = 0.08f;
 }
 

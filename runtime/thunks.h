@@ -9,6 +9,9 @@ extern "C" {
 // True when the thunk reached and dispatched a known target. On failure the
 // original CPU and stack contents are retained for the caller's diagnostics.
 int recomp_run_thunk(X86 *c, uint32_t target);
+// Same bounded probe without logging failure when the caller has another
+// execution fallback (such as the interpreter).
+int recomp_run_thunk_quiet(X86 *c, uint32_t target);
 
 // Generated table.c supplies entry (1), CALL continuation (2), or unknown (0).
 // Runtime-only test binaries use the weak default with no translated entries.

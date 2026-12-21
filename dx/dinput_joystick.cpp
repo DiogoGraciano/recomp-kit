@@ -435,12 +435,19 @@ void joy_write_device_instance(uint32_t at, uint32_t size, bool wide, uint32_t d
 }
 
 uint32_t joy_get_capabilities(ComObj *d, uint32_t out, uint32_t size) {
-    wr32(out + DIDC_OFF_dwFlags, DIDC_ATTACHED);
+    wr32(out + DIDC_OFF_dwFlags, DIDC_ATTACHED | DIDC_FORCEFEEDBACK);
     wr32(out + DIDC_OFF_dwDevType, joy_devtype(d->di_version));
     if (size >= DIDEVCAPS_DX3_SIZE) {
         wr32(out + DIDC_OFF_dwAxes, JOY_AXES);
         wr32(out + DIDC_OFF_dwButtons, JOY_BUTTONS);
         wr32(out + DIDC_OFF_dwPOVs, JOY_POVS);
+    }
+    if (size >= DIDEVCAPS_SIZE) {
+        wr32(out + DIDC_OFF_dwFFSamplePeriod, 10000u);
+        wr32(out + DIDC_OFF_dwFFMinTimeResolution, 1000u);
+        wr32(out + DIDC_OFF_dwFirmwareRevision, 1u);
+        wr32(out + DIDC_OFF_dwHardwareRevision, 1u);
+        wr32(out + DIDC_OFF_dwFFDriverVersion, 1u);
     }
     return DI_OK;
 }

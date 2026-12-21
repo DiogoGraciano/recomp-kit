@@ -61,6 +61,10 @@ void host_pad_set_deadzone(float dz) {
     controls::vpad().set_deadzone(dz);
 }
 
+void host_pad_set_rumble_enabled(int enabled) {
+    controls::vpad().set_rumble_enabled(enabled != 0);
+}
+
 const char *host_pad_native_axes(void) {
     return RECOMP_CONTROLS_NATIVE_AXES;
 }

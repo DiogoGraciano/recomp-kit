@@ -144,6 +144,7 @@ enum ComIface : uint16_t {
     // version 8 vtables.
     IF_DINPUT8,
     IF_DINPUTDEVICE8,
+    IF_DINPUTEFFECT,
     // IDirectSound8: the DirectSound object through its version 8 vtable.
     IF_DSOUND8,
     // Direct3D 8 views share the version 9 resource implementation, while
@@ -178,6 +179,7 @@ enum ComKind : uint16_t {
     K_DSBUFFER,
     K_DINPUT,
     K_DIDEVICE,
+    K_DIEFFECT,
     K_MMSTREAM,     // a multimedia stream over one audio file
     K_MEDIASTREAM,  // its audio media stream
     K_AUDIODATA,    // a guest buffer wrapped for sampling
@@ -388,6 +390,21 @@ struct ComObj {
     JoyAxisRange joy_ranges[6];
     std::vector<JoyFormatSlot> joy_format;
     uint32_t last_sequence = 0; // the newest host pad edge already delivered
+    // Joystick force feedback state.
+    uint32_t di_ff_gain = 10000;
+    bool di_ff_paused = false;
+    bool di_ff_autocenter = true;
+    // --- K_DIEFFECT
+    uint32_t di_eff_device = 0;
+    uint32_t di_eff_guid_idx = 0;
+    uint32_t di_eff_kind = 0; // 0=constant, 1=periodic, 2=ramp, 3=condition
+    uint32_t di_eff_flags = 0;
+    uint32_t di_eff_gain = 10000;
+    uint32_t di_eff_duration = 0xFFFFFFFFu;
+    uint32_t di_eff_mag = 0; // normalized 0..10000
+    bool di_eff_playing = false;
+    bool di_eff_downloaded = false;
+    uint64_t di_eff_start_ms = 0;
 
     // --- DirectShow streaming (K_MMSTREAM, K_MEDIASTREAM, K_AUDIODATA, K_STREAMSAMPLE)
     uint32_t dsh_owner = 0;        // media stream: its multimedia stream; sample: its media stream

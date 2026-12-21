@@ -204,7 +204,7 @@ void recomp_shim_call(X86 *c, uint32_t target) {
 // shim. Almost always a translator bug or an uninitialised function pointer,
 // so it is logged with the target and the guest continues with EAX = 0.
 void recomp_unknown_call(X86 *c, uint32_t target) {
-    if (recomp_run_thunk(c, target))
+    if (recomp_run_thunk_quiet(c, target))
         return;
     // Everything below - the interpreter, the discovery report, a raised fault, the logs -
     // keeps runtime state that belongs to the baton holder: a thread running free (win32.h)

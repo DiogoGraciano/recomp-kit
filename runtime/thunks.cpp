@@ -22,7 +22,7 @@ struct StackWrite {
 };
 } // namespace
 
-extern "C" int recomp_run_thunk(X86 *c, uint32_t target) {
+static int run_thunk_impl(X86 *c, uint32_t target, int quiet) {
     if (!thunk_bytes(target, 1))
         return 0;
     X86 trial = *c;
@@ -91,16 +91,27 @@ extern "C" int recomp_run_thunk(X86 *c, uint32_t target) {
         const StackWrite &w = writes[--nwrites];
         wr32(w.at, w.old);
     }
-    char bytes[49] = {};
-    for (unsigned i = 0; i < 16 && pc < GUEST_SIZE && i < GUEST_SIZE - pc; ++i)
-        snprintf(bytes + i * 3, 4, "%02x ", rd8(pc + i));
-    // Reported once per SHAPE of code, not once per address. A guest that
-    // generates code writes the same routine to a new address every time, so a
-    // per-address report is one line per call - which on a blit path is
-    // thousands a second of formatting and I/O, and a diagnostic that scrolls
-    // away what it was meant to show.
-    char key[80];
-    snprintf(key, sizeof key, "thunk:%s:%.23s", reason, bytes);
-    log_once(key, "guest thunk %08x stopped at %08x (%s), bytes: %s", target, pc, reason, bytes);
+    if (!quiet) {
+        char bytes[49] = {};
+        for (unsigned i = 0; i < 16 && pc < GUEST_SIZE && i < GUEST_SIZE - pc; ++i)
+            snprintf(bytes + i * 3, 4, "%02x ", rd8(pc + i));
+        // Reported once per SHAPE of code, not once per address. A guest that
+        // generates code writes the same routine to a new address every time, so a
+        // per-address report is one line per call - which on a blit path is
+        // thousands a second of formatting and I/O, and a diagnostic that scrolls
+        // away what it was meant to show.
+        char key[80];
+        snprintf(key, sizeof key, "thunk:%s:%.23s", reason, bytes);
+        log_once(key, "guest thunk %08x stopped at %08x (%s), bytes: %s", target, pc, reason,
+                 bytes);
+    }
     return 0;
+}
+
+extern "C" int recomp_run_thunk(X86 *c, uint32_t target) {
+    return run_thunk_impl(c, target, 0);
+}
+
+extern "C" int recomp_run_thunk_quiet(X86 *c, uint32_t target) {
+    return run_thunk_impl(c, target, 1);
 }

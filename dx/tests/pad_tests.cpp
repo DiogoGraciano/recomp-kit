@@ -143,7 +143,18 @@ enum {
     DID_SetDataFormat = 11,
     DID_GetObjectInfo = 14,
     DID_GetDeviceInfo = 15,
+    DID_CreateEffect = 18,
+    DID_EnumEffects = 19,
+    DID_GetEffectInfo = 20,
+    DID_GetForceFeedbackState = 21,
+    DID_SendForceFeedbackCommand = 22,
     DID_Poll = 25,
+    // IDirectInputEffect slots
+    DIE_SetParameters = 6,
+    DIE_Start = 7,
+    DIE_Stop = 8,
+    DIE_GetEffectStatus = 9,
+    DIE_Unload = 11,
     // IDirectInputDevice8A continues the same vtable: EnumEffectsInFile,
     // WriteEffectToFile, BuildActionMap, SetActionMap, GetImageInfo.
     DID8_GetImageInfo = 31,
@@ -340,10 +351,10 @@ static void test_joy_enum_devices() {
     CHECK_EQ(call_method(di, DI_EnumDevices, {0, cb, 0, 0}), DI_OK);
     CHECK_EQ(g_enum_calls, 3u);
 
-    // A pad with force feedback was asked for: there is none.
+    // Force-feedback enumeration now includes the virtual pad.
     g_enum_calls = 0;
     CHECK_EQ(call_method(di, DI_EnumDevices, {4, cb, 0, 0x100 /* DIEDFL_FORCEFEEDBACK */}), DI_OK);
-    CHECK_EQ(g_enum_calls, 0u);
+    CHECK_EQ(g_enum_calls, 1u);
 
     // Mapped mode: no joystick, as today.
     g_pad_mode = 1;
@@ -456,10 +467,10 @@ static void test_joy_dinput8() {
     CHECK_EQ(call_method(di, DI_EnumDevices, {DI8_CLASS_ALL, cb, 0, 0}), DI_OK);
     CHECK_EQ(g_enum_calls, 3u);
 
-    // A pad with force feedback was asked for: there is none.
+    // Force-feedback enumeration now includes the virtual pad.
     g_enum_calls = 0;
     CHECK_EQ(call_method(di, DI_EnumDevices, {DI8_CLASS_GAMECTRL, cb, 0, 0x100}), DI_OK);
-    CHECK_EQ(g_enum_calls, 0u);
+    CHECK_EQ(g_enum_calls, 1u);
 
     // Mapped mode: the version 8 interface serves no joystick either.
     g_attached_only = true;
@@ -497,7 +508,7 @@ static void test_joy_dinput8() {
     gm_zero(caps, SDK_DIDEVCAPS);
     wr32(caps, SDK_DIDEVCAPS);
     CHECK_EQ(call_method(dev, DID_GetCapabilities, {caps}), DI_OK);
-    CHECK_EQ(rd32(caps + 4), 1u); // DIDC_ATTACHED
+    CHECK_EQ(rd32(caps + 4), 0x101u); // DIDC_ATTACHED | DIDC_FORCEFEEDBACK
     CHECK_EQ(rd32(caps + 8), DI8_PAD_DEVTYPE);
     CHECK_EQ(rd32(caps + 12), 6u);
     CHECK_EQ(rd32(caps + 16), 13u);
@@ -609,12 +620,12 @@ static void test_joy_device_state() {
     CHECK_EQ(read_state_axis(dev2, SDK_DIJOYSTATE2, 8), 65535);
     CHECK_EQ(rd8(sc(0x400) + 49), 0x80u);
 
-    // Capabilities: 6 axes, 13 buttons, 1 POV, attached, no force feedback.
+    // Capabilities: 6 axes, 13 buttons, 1 POV, attached, force feedback.
     uint32_t caps = sc(0x200);
     gm_zero(caps, SDK_DIDEVCAPS);
     wr32(caps, SDK_DIDEVCAPS);
     CHECK_EQ(call_method(dev, DID_GetCapabilities, {caps}), DI_OK);
-    CHECK_EQ(rd32(caps + 4), 1u);
+    CHECK_EQ(rd32(caps + 4), 0x101u);
     CHECK_EQ(rd32(caps + 8), 0x0404u);
     CHECK_EQ(rd32(caps + 12), 6u);
     CHECK_EQ(rd32(caps + 16), 13u);
@@ -624,7 +635,7 @@ static void test_joy_device_state() {
     wr32(caps, SDK_DIDEVCAPS_DX3);
     wr32(caps + SDK_DIDEVCAPS_DX3, 0xC0FFEEu);
     CHECK_EQ(call_method(dev, DID_GetCapabilities, {caps}), DI_OK);
-    CHECK_EQ(rd32(caps + 4), 1u);
+    CHECK_EQ(rd32(caps + 4), 0x101u);
     CHECK_EQ(rd32(caps + 8), 0x0404u);
     CHECK_EQ(rd32(caps + 12), 6u);
     CHECK_EQ(rd32(caps + 16), 13u);
@@ -1127,6 +1138,92 @@ static void test_keyboard_objects() {
     CHECK_EQ(g_kobj_calls, 3u);
 }
 
+static uint32_t g_eff_calls = 0;
+static void enum_effects_cb(X86 *c) {
+    uint32_t info = arg(c, 0);
+    if (rd32(info) == 280u && rd8(info + 32) != 0)
+        ++g_eff_calls;
+    set_eax(c, 1);
+}
+
+static void test_joystick_force_feedback() {
+    cpu_reset();
+    pad_reset();
+    static uint32_t cb = imports_alloc_trampoline("TEST", "EnumEffectsCb", enum_effects_cb, 2);
+    static const uint8_t guid_const[16] = {0x20, 0x1C, 0x54, 0x13, 0x33, 0x8E, 0xD0, 0x11,
+                                           0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35};
+    static const uint8_t guid_sine[16] = {0x23, 0x1C, 0x54, 0x13, 0x33, 0x8E, 0xD0, 0x11,
+                                          0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35};
+    uint32_t dev = make_joystick(SDK_DIJOYSTATE);
+    g_eff_calls = 0;
+    CHECK_EQ(call_method(dev, DID_EnumEffects, {cb, 0, 0}), DI_OK);
+    CHECK(g_eff_calls >= 11u);
+
+    uint32_t info = sc(0x700);
+    gm_zero(info, 280);
+    wr32(info, 280);
+    put_guid(sc(0x40), guid_const);
+    CHECK_EQ(call_method(dev, DID_GetEffectInfo, {info, sc(0x40)}), DI_OK);
+    CHECK_EQ(rd32(info + 20), 1u);
+
+    uint32_t cf = sc(0x300);
+    wr32(cf, 10000u);
+    uint32_t eff_desc = sc(0x340);
+    gm_zero(eff_desc, 0x38);
+    wr32(eff_desc + 0x00, 0x38);
+    wr32(eff_desc + 0x08, 0xFFFFFFFFu);
+    wr32(eff_desc + 0x10, 10000u);
+    wr32(eff_desc + 0x2c, 4u);
+    wr32(eff_desc + 0x30, cf);
+    wr32(sc(0x50), 0);
+    CHECK_EQ(call_method(dev, DID_CreateEffect, {sc(0x40), eff_desc, sc(0x50), 0}), DI_OK);
+    uint32_t eff = rd32(sc(0x50));
+    CHECK(eff != 0);
+    CHECK_EQ(call_method(eff, DIE_Start, {1, 0}), DI_OK);
+    CHECK_EQ(g_rumble_low, 65535u);
+    CHECK_EQ(g_rumble_high, 32767u);
+
+    uint32_t status = sc(0x60);
+    CHECK_EQ(call_method(eff, DIE_GetEffectStatus, {status}), DI_OK);
+    CHECK_EQ(rd32(status), 1u);
+
+    // Pause / continue / stop-all commands update motors.
+    CHECK_EQ(call_method(dev, DID_SendForceFeedbackCommand, {4u /* DISFFC_PAUSE */}), DI_OK);
+    CHECK_EQ(g_rumble_low, 0u);
+    CHECK_EQ(g_rumble_high, 0u);
+    CHECK_EQ(call_method(dev, DID_SendForceFeedbackCommand, {8u /* DISFFC_CONTINUE */}), DI_OK);
+    CHECK_EQ(g_rumble_low, 65535u);
+
+    // Periodic effect drives high motor.
+    put_guid(sc(0x40), guid_sine);
+    uint32_t per = sc(0x380);
+    wr32(per, 8000u);
+    wr32(eff_desc + 0x30, per);
+    CHECK_EQ(call_method(dev, DID_CreateEffect, {sc(0x40), eff_desc, sc(0x54), 0}), DI_OK);
+    uint32_t eff2 = rd32(sc(0x54));
+    CHECK_EQ(call_method(eff2, DIE_Start, {1, 0}), DI_OK);
+    CHECK_EQ(g_rumble_high, 52428u);
+
+    // Stop / release zero motors cleanly.
+    CHECK_EQ(call_method(eff, DIE_Stop, {}), DI_OK);
+    CHECK_EQ(call_method(eff2, DIE_Unload, {}), DI_OK);
+    CHECK_EQ(g_rumble_low, 0u);
+    CHECK_EQ(g_rumble_high, 0u);
+
+    // DIPROP_FFGAIN scales output.
+    uint32_t p = sc(0x3a0);
+    gm_zero(p, 20);
+    wr32(p, 20);
+    wr32(p + 4, 16);
+    wr32(p + 16, 5000u);
+    CHECK_EQ(call_method(dev, DID_SetProperty, {7u /* DIPROP_FFGAIN */, p}), DI_OK);
+    CHECK_EQ(call_method(eff, DIE_Start, {1, 0}), DI_OK);
+    CHECK_EQ(g_rumble_low, 32767u);
+    CHECK_EQ(call_method(dev, DID_SendForceFeedbackCommand, {2u /* DISFFC_STOPALL */}), DI_OK);
+    CHECK_EQ(g_rumble_low, 0u);
+    CHECK_EQ(g_rumble_high, 0u);
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     mem_init();
@@ -1153,6 +1250,7 @@ int main() {
         {"joystick objects", test_joy_objects},
         {"joystick buffered data", test_joy_device_data},
         {"joystick custom format", test_joy_custom_format},
+        {"joystick force feedback", test_joystick_force_feedback},
         {"xinput", test_xinput},
     };
     for (const auto &t : tests) {
