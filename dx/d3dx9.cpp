@@ -1053,7 +1053,7 @@ static FxParam *param_named(FxEffect &fx, const std::string &name) {
 // fixed when the effect loads, and the sampler's own states change only
 // through a write to it. The earlier phase of an in-run A/B resolves the name
 // on every call.
-static uint32_t sampler_texture(FxEffect &fx, const FxParam &sampler) {
+static bool sampler_texture(FxEffect &fx, const FxParam &sampler, uint32_t *out) {
     if (sampler.sampler_tex_param == -2 || sampler.sampler_tex_count != fx.params.size() ||
         sampler.sampler_tex_stamp != sampler.stamp || recomp_ab::old(recomp_ab::SAMPLER)) {
         sampler.sampler_tex_param = -1;
@@ -1071,7 +1071,10 @@ static uint32_t sampler_texture(FxEffect &fx, const FxParam &sampler) {
                 }
             }
     }
-    return sampler.sampler_tex_param < 0 ? 0 : fx.params[(size_t)sampler.sampler_tex_param].texture;
+    if (sampler.sampler_tex_param < 0)
+        return false;
+    *out = fx.params[(size_t)sampler.sampler_tex_param].texture;
+    return true;
 }
 
 struct D9Pipeline;
@@ -1136,7 +1139,9 @@ static uint32_t bind_constants(FxEffect &fx, const std::vector<uint8_t> &code, f
         FxParam *p = resolved[ci] < 0 ? nullptr : &fx.params[(size_t)resolved[ci]];
         if (c.set == 3) { // a sampler: register index is the stage
             if (p && c.index < 16) {
-                pl.sampler_tex[c.index] = sampler_texture(fx, *p);
+                uint32_t tex = 0;
+                if (sampler_texture(fx, *p, &tex))
+                    pl.sampler_tex[c.index] = tex;
                 for (const FxState &s : p->sampler)
                     if (!states_held || !s.preshader.empty())
                         apply_state(fx, pl, s, c.index);

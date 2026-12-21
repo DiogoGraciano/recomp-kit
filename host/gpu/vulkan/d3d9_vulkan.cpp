@@ -1782,6 +1782,11 @@ class VkRenderer final : public D9Backend {
         for (const auto &def : p.defs)
             if (def.first < n)
                 memcpy(out + (size_t)def.first * 16, def.second.data(), 16);
+        if (p.pixel && p.major == 1) {
+            float *f = reinterpret_cast<float *>(out);
+            for (uint32_t i = 0; i < n * 4u; ++i)
+                f[i] = std::max(-1.0f, std::min(1.0f, f[i]));
+        }
     }
 
     // ---- passes ------------------------------------------------------------------
@@ -2463,7 +2468,9 @@ class VkRenderer final : public D9Backend {
         if (shadow_sampler_)
             return shadow_sampler_;
         VkSamplerCreateInfo sc{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        sc.addressModeU = sc.addressModeV = sc.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sc.addressModeU = sc.addressModeV = sc.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        sc.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
         sc.magFilter = sc.minFilter = VK_FILTER_LINEAR;
         sc.compareEnable = VK_TRUE;
         sc.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
