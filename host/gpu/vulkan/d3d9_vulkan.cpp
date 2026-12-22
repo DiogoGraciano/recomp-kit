@@ -17,6 +17,7 @@
 #include "../../../dx/d3d9_shader.h"
 #include "../../../dx/host_d9.h"
 #include "../../../platform/os.h"
+#include "../../../runtime/layout.h"
 #include "../../present.h"
 #include "../d3d9_backend.h"
 #include "../d3d9_common.h"
@@ -31,6 +32,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -317,6 +319,13 @@ struct Buf {
     std::vector<uint8_t> shadow;
     uint64_t used = 0;
     std::vector<SpareBuf> spares;
+    // Transient slice in cur_->ring for buffers updated while still in flight.
+    VkBuffer ring_buf = VK_NULL_HANDLE;
+    uint64_t ring_offset = 0;
+    uint8_t *ring_data = nullptr;
+    uint64_t ring_serial = 0;
+    bool ring_drawn = false;
+    bool shadow_dirty = false; // shadow holds newer bytes than buf.map
 };
 
 // Space for one frame's transient data: uniforms, inline geometry, uploads.
@@ -496,6 +505,7 @@ class VkRenderer final : public D9Backend {
             oneshot_pool_ = VK_NULL_HANDLE;
         }
         if (cache_) {
+            save_pipeline_cache();
             vkDestroyPipelineCache(vk_, cache_, nullptr);
             cache_ = VK_NULL_HANDLE;
         }
@@ -721,13 +731,35 @@ class VkRenderer final : public D9Backend {
             if (b.buf.map)
                 memcpy(b.buf.map, b.shadow.data(), b.shadow.size());
             b.used = 0;
+            b.ring_buf = VK_NULL_HANDLE;
+            b.ring_offset = 0;
+            b.ring_data = nullptr;
+            b.ring_serial = 0;
+            b.ring_drawn = false;
+            b.shadow_dirty = false;
             return;
         }
-        // A buffer an unfinished frame reads is replaced rather than written;
-        // see the Metal renderer for the scheme.
+        // A buffer an unfinished frame reads takes a transient slice from the
+        // frame ring instead of allocating a new VkBuffer per upload; buffers
+        // larger than 4 MiB fall back to the spare pool.
         poll();
         const uint64_t done = completed_;
-        if (b.used > done) {
+        if (b.used > done || (b.ring_buf && cur_ && b.ring_serial == cur_->serial)) {
+            if (b.shadow.size() <= (4u << 20)) {
+                if (b.ring_buf && cur_ && b.ring_serial == cur_->serial && !b.ring_drawn) {
+                    memcpy(b.ring_data + offset, bytes, size);
+                } else {
+                    Slice sl = ring_alloc(std::max<size_t>(b.shadow.size(), 4), 16);
+                    memcpy(sl.data, b.shadow.data(), b.shadow.size());
+                    b.ring_buf = sl.buffer;
+                    b.ring_offset = sl.offset;
+                    b.ring_data = sl.data;
+                    b.ring_serial = cur_->serial;
+                    b.ring_drawn = false;
+                }
+                b.shadow_dirty = true;
+                return;
+            }
             SpareBuf retired{b.buf, b.used, offset, end};
             size_t pick = b.spares.size();
             for (size_t i = 0; i < b.spares.size(); ++i)
@@ -752,10 +784,65 @@ class VkRenderer final : public D9Backend {
                 b.spares.erase(b.spares.begin());
             }
             b.used = 0;
+            b.ring_buf = VK_NULL_HANDLE;
+            b.ring_offset = 0;
+            b.ring_data = nullptr;
+            b.ring_serial = 0;
+            b.ring_drawn = false;
+            b.shadow_dirty = false;
             return;
         }
-        if (b.buf.map)
-            memcpy(b.buf.map + offset, bytes, size);
+        b.ring_buf = VK_NULL_HANDLE;
+        b.ring_offset = 0;
+        b.ring_data = nullptr;
+        b.ring_serial = 0;
+        b.ring_drawn = false;
+        if (b.buf.map) {
+            if (b.shadow_dirty) {
+                memcpy(b.buf.map, b.shadow.data(), b.shadow.size());
+                b.shadow_dirty = false;
+            } else {
+                memcpy(b.buf.map + offset, bytes, size);
+            }
+        }
+    }
+    bool resolve_buffer(Buf &b, VkBuffer *out_buf, VkDeviceSize *out_off) {
+        if (b.ring_buf && cur_ && b.ring_serial == cur_->serial) {
+            b.ring_drawn = true;
+            *out_buf = b.ring_buf;
+            *out_off = b.ring_offset;
+            return true;
+        }
+        if (b.shadow_dirty) {
+            poll();
+            if (b.buf.buffer && b.buf.map && b.buf.size >= b.shadow.size() &&
+                b.used <= completed_) {
+                memcpy(b.buf.map, b.shadow.data(), b.shadow.size());
+                b.shadow_dirty = false;
+                b.ring_buf = VK_NULL_HANDLE;
+                b.ring_offset = 0;
+                b.ring_data = nullptr;
+                b.ring_serial = 0;
+                b.ring_drawn = false;
+            } else {
+                Slice sl = ring_alloc(std::max<size_t>(b.shadow.size(), 4), 16);
+                memcpy(sl.data, b.shadow.data(), b.shadow.size());
+                b.ring_buf = sl.buffer;
+                b.ring_offset = sl.offset;
+                b.ring_data = sl.data;
+                b.ring_serial = cur_->serial;
+                b.ring_drawn = true;
+                *out_buf = sl.buffer;
+                *out_off = sl.offset;
+                return true;
+            }
+        }
+        if (!b.buf.buffer)
+            return false;
+        b.used = serial_;
+        *out_buf = b.buf.buffer;
+        *out_off = 0;
+        return true;
     }
     void buffer_drop(uint32_t id) override {
         auto it = buffers_.find(id);
@@ -1032,13 +1119,12 @@ class VkRenderer final : public D9Backend {
             VkDeviceSize off = 0;
             if (st.buffer) {
                 auto b = buffers_.find(st.buffer);
-                if (b == buffers_.end() || !b->second.buf.buffer) {
+                VkDeviceSize base_off = 0;
+                if (b == buffers_.end() || !resolve_buffer(b->second, &vb, &base_off)) {
                     skip("missing vertex buffer");
                     return;
                 }
-                b->second.used = serial_;
-                vb = b->second.buf.buffer;
-                off = st.offset;
+                off = base_off + st.offset;
             } else if (d.inline_vertices) {
                 Slice sl = ring_alloc(d.inline_bytes, 4);
                 memcpy(sl.data, d.inline_vertices, d.inline_bytes);
@@ -1291,8 +1377,10 @@ class VkRenderer final : public D9Backend {
             dev_->commit(cb);
         }
         ++presents_;
-        if (presents_ % 300 == 1)
+        if (presents_ % 300 == 1) {
             report();
+            save_pipeline_cache();
+        }
         follow_drawable();
     }
 
@@ -2341,8 +2429,82 @@ class VkRenderer final : public D9Backend {
         if (vkCreatePipelineLayout(vk_, &pci, nullptr, &layout_) != VK_SUCCESS)
             return false;
         VkPipelineCacheCreateInfo cci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-        vkCreatePipelineCache(vk_, &cci, nullptr, &cache_);
+        pipeline_cache_path_ = resolve_pipeline_cache_path();
+        saved_pipeline_count_ = 0;
+        std::vector<uint8_t> init_data;
+        if (!pipeline_cache_path_.empty()) {
+            FILE *f = fopen(pipeline_cache_path_.c_str(), "rb");
+            if (f) {
+                if (fseek(f, 0, SEEK_END) == 0) {
+                    long sz = ftell(f);
+                    if (sz > 0 && sz <= (64l << 20)) {
+                        rewind(f);
+                        init_data.resize((size_t)sz);
+                        if (fread(init_data.data(), 1, init_data.size(), f) != init_data.size())
+                            init_data.clear();
+                    }
+                }
+                fclose(f);
+            }
+        }
+        if (!init_data.empty()) {
+            cci.initialDataSize = init_data.size();
+            cci.pInitialData = init_data.data();
+        }
+        if (vkCreatePipelineCache(vk_, &cci, nullptr, &cache_) != VK_SUCCESS &&
+            !init_data.empty()) {
+            VkPipelineCacheCreateInfo empty{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            vkCreatePipelineCache(vk_, &empty, nullptr, &cache_);
+        }
         return true;
+    }
+
+    static std::string resolve_pipeline_cache_path() {
+        if (recomp_env("D3D9_NO_PIPELINE_CACHE"))
+            return {};
+        const char *env_profile = recomp_env("PROFILE_DIR");
+        std::string dir = (env_profile && env_profile[0]) ? env_profile : host_layout().profile_dir;
+        if (dir.empty())
+            return {};
+        return dir + "/d3d9-vk-pipeline.cache";
+    }
+
+    void save_pipeline_cache() {
+        if (!cache_ || pipeline_cache_path_.empty() || pipelines_.size() == saved_pipeline_count_)
+            return;
+        size_t sz = 0;
+        if (vkGetPipelineCacheData(vk_, cache_, &sz, nullptr) != VK_SUCCESS || !sz)
+            return;
+        std::vector<uint8_t> data(sz);
+        if (vkGetPipelineCacheData(vk_, cache_, &sz, data.data()) != VK_SUCCESS || !sz)
+            return;
+        std::filesystem::path target(pipeline_cache_path_);
+        std::filesystem::path parent = target.parent_path();
+        if (!parent.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(parent, ec);
+            if (ec)
+                return;
+        }
+        std::string tmp = pipeline_cache_path_ + ".XXXXXX";
+        const int fd = os_mkstemp(tmp.data());
+        if (fd < 0)
+            return;
+        FILE *f = (FILE *)os_fdopen(fd, "wb");
+        if (!f) {
+            os_fd_close(fd);
+            os_unlink(tmp.c_str());
+            return;
+        }
+        bool ok = fwrite(data.data(), 1, sz, f) == sz;
+        ok = (fclose(f) == 0) && ok;
+        if (ok)
+            ok = os_rename(tmp.c_str(), pipeline_cache_path_.c_str()) == 0;
+        if (!ok) {
+            os_unlink(tmp.c_str());
+            return;
+        }
+        saved_pipeline_count_ = pipelines_.size();
     }
 
     struct SetKey {
@@ -2577,12 +2739,15 @@ class VkRenderer final : public D9Backend {
         if (!fan) {
             if (d.index_buffer) {
                 auto b = buffers_.find(d.index_buffer);
-                if (b == buffers_.end() || !b->second.buf.buffer)
+                if (b == buffers_.end())
                     return;
                 if ((uint64_t)(d.start + count) * isize > b->second.shadow.size())
                     return;
-                b->second.used = serial_;
-                bind_index(b->second.buf.buffer, 0, itype);
+                VkBuffer ib = VK_NULL_HANDLE;
+                VkDeviceSize base_off = 0;
+                if (!resolve_buffer(b->second, &ib, &base_off))
+                    return;
+                bind_index(ib, base_off, itype);
                 vkCmdDrawIndexed(cb, count, instances, d.start, d.base_vertex, 0);
             } else {
                 Slice s = ring_alloc((uint64_t)count * isize, 4);
@@ -2830,6 +2995,8 @@ class VkRenderer final : public D9Backend {
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipelineCache cache_ = VK_NULL_HANDLE;
+    std::string pipeline_cache_path_;
+    size_t saved_pipeline_count_ = 0;
     HostBuffer zero_, readback_;
     VkCommandPool oneshot_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer oneshot_cb_ = VK_NULL_HANDLE;

@@ -280,7 +280,15 @@ class RenderThread {
         if (!threaded_) {
             execute(*filling_);
             filling_->clear();
-            return f();
+            if constexpr (std::is_void<decltype(f())>::value) {
+                f();
+                publish_queries();
+                return;
+            } else {
+                auto result = f();
+                publish_queries();
+                return result;
+            }
         }
         if (pumped_)
             return sync_on_pump(std::forward<F>(f));
@@ -290,7 +298,15 @@ class RenderThread {
         idle_cv_.wait(lock, [this] { return queue_.empty() && !busy_; });
         ++stats_.syncs;
         stats_.sync_ns += os_monotonic_ns() - t0;
-        return f(); // the worker waits on m_ for new work, so it cannot run now
+        if constexpr (std::is_void<decltype(f())>::value) {
+            f();
+            publish_queries();
+            return;
+        } else {
+            auto result = f(); // the worker waits on m_ for new work, so it cannot run now
+            publish_queries();
+            return result;
+        }
     }
 
     // The pumped queue's present: the game waits only while frames_ahead_ presents are
@@ -627,6 +643,9 @@ class RenderThread {
     // and GetData reads the table: an answer to an older Issue is not ready.
     uint32_t frames_ahead() const {
         return frames_ahead_;
+    }
+    bool threaded() const {
+        return threaded_;
     }
     bool pumped() const {
         return pumped_;
@@ -970,9 +989,9 @@ int host_d9_query_result(uint32_t id, uint32_t *count) {
     RenderThread *t = render_thread();
     if (!t || !count)
         return -1;
-    // Only the browser pays a main-thread round trip for this; elsewhere the
-    // answer stays exact and in step, as it always was.
-    if (!t->pumped())
+    // Use published query results whenever the render thread runs off-thread;
+    // keep the synchronous exact path only when RECOMP_D3D9_THREAD=0.
+    if (!t->threaded())
         return t->sync([&] { return backend()->query_result(id, count); });
     return t->query_peek(id, count);
 }
