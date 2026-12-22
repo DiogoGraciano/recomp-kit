@@ -47,6 +47,7 @@
 // ---------------------------------------------------------------------------
 static int g_pad_mode = 2;
 static int g_pad_apis = 1;
+static int g_centered_triggers = 0;
 static bool g_attached_only = false, g_attached = false;
 static HostPadState g_pad;
 static uint32_t g_pad_packet = 0;
@@ -62,6 +63,7 @@ static void pad_reset() {
     g_pad_mode = 2;
     g_pad_apis = 1;
     g_attached_only = g_attached = false;
+    g_centered_triggers = 0;
     memset(&g_pad, 0, sizeof g_pad);
     g_pad_packet = 0;
     g_pad_events.clear();
@@ -115,6 +117,9 @@ const char *host_pad_native_axes(void) {
 }
 const char *host_pad_native_buttons(void) {
     return kDefaultButtons;
+}
+int host_pad_native_centered_triggers(void) {
+    return g_centered_triggers;
 }
 } // extern "C"
 
@@ -303,6 +308,30 @@ static void test_joy_pure_helpers() {
     e.value = 0;
     CHECK(joy_event(e, r, &ofs, &data));
     CHECK_EQ((int32_t)data, 0);
+    // With centered triggers, LT/RT rest at centre (32768) and full pull hits max (65535),
+    // and digital L2/R2 button edges (pad bits 6 and 7) are suppressed.
+    g_centered_triggers = 1;
+    e.index = 4; // l2 -> Rx
+    e.value = 0;
+    CHECK(joy_event(e, r, &ofs, &data));
+    CHECK_EQ((int32_t)data, 32768);
+    e.value = 32767;
+    CHECK(joy_event(e, r, &ofs, &data));
+    CHECK_EQ((int32_t)data, 65535);
+    e.index = 5; // r2 -> Ry
+    e.value = 0;
+    CHECK(joy_event(e, r, &ofs, &data));
+    CHECK_EQ((int32_t)data, 32768);
+    e.value = 32767;
+    CHECK(joy_event(e, r, &ofs, &data));
+    CHECK_EQ((int32_t)data, 65535);
+    e.kind = 0;
+    e.index = 6; // l2 button bit suppressed
+    e.value = 1;
+    CHECK(!joy_event(e, r, &ofs, &data));
+    e.index = 7; // r2 button bit suppressed
+    CHECK(!joy_event(e, r, &ofs, &data));
+    g_centered_triggers = 0;
     e.kind = 7;
     CHECK(!joy_event(e, r, &ofs, &data));
 }
@@ -613,6 +642,27 @@ static void test_joy_device_state() {
     CHECK_EQ(read_state_axis(dev, SDK_DIJOYSTATE, 12), 100);
     g_pad.l2 = 0;
     CHECK_EQ(read_state_axis(dev, SDK_DIJOYSTATE, 12), -100);
+    // Centered triggers rest at 0..65535 centre (32768), reach 65535 when pulled,
+    // and suppress synthetic digital L2/R2 button bytes.
+    set_range(dev, PH_DEVICE, 0, 0, 65535);
+    g_centered_triggers = 1;
+    g_pad.l2 = 0;
+    g_pad.r2 = 0;
+    g_pad.buttons = (1u << 6) | (1u << 7);
+    CHECK_EQ(read_state_axis(dev, SDK_DIJOYSTATE, 12), 32768);
+    CHECK_EQ(read_state_axis(dev, SDK_DIJOYSTATE, 16), 32768);
+    CHECK_EQ(rd8(sc(0x400) + 48 + 6), 0u);
+    CHECK_EQ(rd8(sc(0x400) + 48 + 7), 0u);
+    g_pad.l2 = 255;
+    g_pad.r2 = 255;
+    CHECK_EQ(read_state_axis(dev, SDK_DIJOYSTATE, 12), 65535);
+    CHECK_EQ(read_state_axis(dev, SDK_DIJOYSTATE, 16), 65535);
+    CHECK_EQ(rd8(sc(0x400) + 48 + 6), 0u);
+    CHECK_EQ(rd8(sc(0x400) + 48 + 7), 0u);
+    g_pad.buttons = 1 << 0;
+    g_pad.l2 = 0;
+    g_pad.r2 = 0;
+    g_centered_triggers = 0;
 
     // DIJOYSTATE2 is accepted, and the state is laid out the same.
     uint32_t dev2 = make_joystick(SDK_DIJOYSTATE2);
@@ -728,14 +778,16 @@ static void test_joy_objects() {
     uint32_t type = rd32(o + 24);
     CHECK_EQ(type & 0xFF, 4u);          // DIDFT_PSHBUTTON
     CHECK_EQ((type >> 8) & 0xFFFF, 1u); // instance 1
+    CHECK_EQ(rd32(o + 28), 0u);         // buttons are not FF actuators
     CHECK(rd8(o + SDK_DIDOI_OFF_tszName) != 0);
     // ... and by id, which is that dwType.
     gm_zero(o + 4, SDK_DIDEVICEOBJECTINSTANCEA - 4);
     CHECK_EQ(call_method(dev, DID_GetObjectInfo, {o, type, PH_BYID}), DI_OK);
     CHECK_EQ(rd32(o + 20), 49u);
-    // X axis carries GUID_XAxis.
+    // X axis carries GUID_XAxis and DIDOI_FFACTUATOR.
     CHECK_EQ(call_method(dev, DID_GetObjectInfo, {o, 0, PH_BYOFFSET}), DI_OK);
     CHECK(!memcmp(gm_ptr(o + 4), kGuidXAxis, 16));
+    CHECK_EQ(rd32(o + 28), 1u);
     CHECK(call_method(dev, DID_GetObjectInfo, {o, 7, PH_BYOFFSET}) != DI_OK);
 
     // A wide DirectInput hands out the W record.

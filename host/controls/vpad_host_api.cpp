@@ -73,4 +73,8 @@ const char *host_pad_native_buttons(void) {
     return RECOMP_CONTROLS_NATIVE_BUTTONS;
 }
 
+int host_pad_native_centered_triggers(void) {
+    return RECOMP_CONTROLS_NATIVE_CENTERED_TRIGGERS;
+}
+
 } // extern "C"

@@ -344,6 +344,9 @@ void host_pad_set_rumble_enabled(int enabled);
  * Weak defaults: the spec order. */
 const char *host_pad_native_axes(void);
 const char *host_pad_native_buttons(void);
+/* 1 when DirectInput triggers rest at axis centre (32768) and suppress
+ * synthetic digital L2/R2 button bits (for games expecting half-axes). */
+int host_pad_native_centered_triggers(void);
 
 // ---------------------------------------------------------------------------
 // How the guest has been reaching its surfaces.

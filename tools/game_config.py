@@ -199,15 +199,16 @@ def load_controls(controls, touch, source):
     controls["mapped"] = mapped
 
     native = dict(controls.get("native", {}))
-    unknown_native = sorted(k for k in native if k not in ("xinput", "dinput", "attached_only", "axes", "buttons"))
+    unknown_native = sorted(k for k in native if k not in ("xinput", "dinput", "attached_only", "centered_triggers", "axes", "buttons"))
     if unknown_native:
-        raise ValueError("%s: [controls.native] may name only xinput, dinput, attached_only, axes, buttons, not %s"
+        raise ValueError("%s: [controls.native] may name only xinput, dinput, attached_only, centered_triggers, axes, buttons, not %s"
                          % (source, ", ".join(unknown_native)))
     native.setdefault("xinput", True)
     native.setdefault("dinput", True)
     native.setdefault("attached_only", False)
-    if any(not isinstance(native[key], bool) for key in ("xinput", "dinput", "attached_only")):
-        raise ValueError("%s: [controls.native] xinput, dinput and attached_only must be booleans" % source)
+    native.setdefault("centered_triggers", False)
+    if any(not isinstance(native[key], bool) for key in ("xinput", "dinput", "attached_only", "centered_triggers")):
+        raise ValueError("%s: [controls.native] xinput, dinput, attached_only and centered_triggers must be booleans" % source)
     axes = native.setdefault("axes", ["x", "y", "z", "rz", "rx", "ry"])
     if not isinstance(axes, list) or sorted(axes) != sorted(NATIVE_AXES):
         raise ValueError("%s: [controls.native] axes must list all six of %s exactly once, not %r"

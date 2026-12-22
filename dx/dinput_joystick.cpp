@@ -161,6 +161,8 @@ double stick_position(int16_t v) {
     return v / 32767.0;
 }
 double trigger_position(double fraction) {
+    if (host_pad_native_centered_triggers())
+        return fraction; // 0..1: rests at axis centre (32768), full pull = max (65535)
     return fraction * 2.0 - 1.0;
 }
 
@@ -202,8 +204,11 @@ void fill_state(uint8_t *buf, const HostPadState &s, const JoyAxisRange ranges[6
     // The POVs this pad does not have read centred, as DirectInput reports them.
     for (uint32_t i = 1; i < JOY_POV_COUNT; ++i)
         put32(JOY_OFF_POV + 4 * i, 0xFFFFFFFFu);
+    const bool centered = host_pad_native_centered_triggers() != 0;
     for (int b = 0; b < JOY_BUTTONS; ++b) {
         int bit = order.button_bit[b];
+        if (centered && (bit == 6 || bit == 7))
+            continue;
         if (bit >= 0 && (s.buttons & (1u << bit)))
             buf[JOY_OFF_BUTTONS + b] = 0x80;
     }
@@ -266,6 +271,7 @@ void write_object_instance(uint32_t at, uint32_t size, bool wide, const ComObj *
     uint32_t ofs = guest_ofs(d, index);
     wr32(at + DIDOI_OFF_dwOfs, ofs == 0xFFFFFFFFu ? o.ofs : ofs);
     wr32(at + DIDOI_OFF_dwType, o.type);
+    wr32(at + DIDOI_OFF_dwFlags, index < 2 ? 1u : 0u); // DIDOI_FFACTUATOR on X/Y axes
     uint32_t tail = DIDOI_OFF_tszName + DIDOI_NAME_CHARS * (wide ? 2u : 1u);
     if (wide)
         di_put_wide(at + DIDOI_OFF_tszName, o.name, DIDOI_NAME_CHARS);
@@ -379,6 +385,8 @@ bool joy_event(const HostPadEvent &e, const JoyAxisRange ranges[6], uint32_t *of
     NativeOrder order = native_order();
     switch (e.kind) {
     case 0: // button: index is the pad bit
+        if (host_pad_native_centered_triggers() && (e.index == 6 || e.index == 7))
+            return false;
         for (int b = 0; b < JOY_BUTTONS; ++b)
             if (order.button_bit[b] == (int)e.index) {
                 *ofs = JOY_OFF_BUTTONS + (uint32_t)b;
